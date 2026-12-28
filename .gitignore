@@ -1,0 +1,48 @@
+# Flow-Local-Bridge 本地敏感数据与运行产物隔离规则
+# 严禁将任何个人登录态、Cookie、日志或生成视频提交至公开仓库
+
+# 本地独立 Chrome 配置文件（含用户登录态与 Cookie）
+chrome_profile/
+/chrome_profile/
+
+# 默认输出目录（下载的视频、任务状态、页面截图）
+outputs/
+/outputs/
+
+# 运行日志
+logs/
+/logs/
+
+# Python 字节码与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 环境变量与本地敏感配置
+.env
+.env.*
+*.local.yaml
+*.local.json
+
+# 虚拟环境
+.venv/
+venv/
+ENV/
+env/
+
+# 打包与构建产物
+build/
+dist/
+*.egg-info/
+
+# 编辑器与系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+*.zip

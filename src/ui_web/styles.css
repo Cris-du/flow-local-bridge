@@ -1,0 +1,47 @@
+:root{--apple-blue:#0667d7;--bg:#f5f5f7;--paper:white;--ink:#1d1d20;--muted:#656570;--line:#dedee5;--tint:#e7f1ff;--error:#bf3530;color-scheme:light}
+.dark{--bg:#151517;--paper:#222226;--ink:#f6f6fa;--muted:#b1b1bd;--line:#414146;--tint:#233950;--apple-blue:#2878dd;--error:#ff9a91;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei UI",sans-serif}
+header,header div,nav,.between,.between>div,.tools,.versions,.refs,#drawer div{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.between{justify-content:space-between}
+header{position:sticky;top:0;z-index:2;padding:16px 2.6vw;background:var(--paper);border-bottom:1px solid var(--line);display:grid;grid-template-columns:1fr auto 1fr}
+header div:last-child{justify-content:end}
+nav{background:var(--bg);padding:4px;border-radius:13px;gap:2px}
+button,input,textarea,select{font:inherit;color:inherit;padding:8px 13px;background:var(--bg);border:1px solid transparent;border-radius:10px;max-width:100%}
+button,select{cursor:pointer;font-weight:500}
+button:hover,select:hover{filter:brightness(.94)}
+button:disabled{opacity:.5;cursor:default}
+nav .active,.toolbar button{background:var(--paper);box-shadow:0 1px 5px #0001}
+button.primary,.toolbar .primary{background:var(--apple-blue);color:white}
+#login,.selected,.star{background:var(--tint)}
+#login,#projects{max-width:15vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:22px}
+#theme,#settings{font-size:20px;padding:3px 9px;background:transparent}
+main{width:min(1120px,92%);margin:25px auto 90px}
+h1{font-size:29px;letter-spacing:-1px;margin:12px 0 19px}
+section,article,dialog{border-radius:20px;background:var(--paper);padding:20px;border:1px solid var(--line);box-shadow:0 3px 12px #00000004;color:inherit}
+textarea{width:100%;resize:vertical;display:block;margin-bottom:12px}
+#lines{background:none;font-size:16px;padding:4px}
+.toolbar{margin:24px 0 15px}
+article{margin-bottom:14px;scroll-margin-top:95px}
+article input{width:155px}
+article p{white-space:pre-wrap;overflow-wrap:anywhere;color:inherit;font-size:16px}
+p,small,#progress,#count{color:var(--muted)}
+.tools,.refs,.versions{margin-top:12px}
+.versions{align-items:start}
+figure{width:calc(33.333% - 6px);padding:9px;border-radius:14px;margin:0;border:2px solid var(--line)}
+figure.selected{border-color:var(--apple-blue)}
+img,video{display:block;width:100%;height:185px;background:var(--bg);object-fit:contain;border-radius:8px;margin-bottom:8px}
+.refs img{width:64px;height:50px}
+.error{color:var(--error);margin-top:10px}
+dialog{width:520px;max-height:90vh}
+dialog::backdrop{background:#1114;backdrop-filter:blur(4px)}
+#drawer{margin:0 0 0 auto;height:100vh;max-height:100vh;width:410px;border-radius:20px 0 0 20px}
+label{display:block;margin:20px 0 7px;font-weight:600}
+#drawer div{margin-bottom:8px}
+#adapt input{width:100%}
+hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+#toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:12px 22px;border-radius:18px;z-index:5}
+.empty{text-align:center;padding:55px;color:var(--muted);border:1px dashed var(--line);border-radius:18px}
+.pick{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.pick img{height:110px}
+@media(max-width:1120px){header{padding:12px 10px}header button,nav button,header select{padding:7px 8px}#login,#projects{max-width:135px}}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flow · 创作工作台</title><link rel="stylesheet" href="/static/styles.css">
+<header>
+<div><select id="projects" aria-label="切换项目"></select><button id="new">＋ 新建项目</button></div>
+<nav><button data-zone="1">1. 图片素材</button><button data-zone="2">2. 视频生成</button><button data-zone="3">3. 选片</button></nav>
+<div><button id="login">登录 Google Flow</button><button id="theme" title="切换深浅色">☾</button><button id="settings" title="设置">⚙</button></div>
+</header>
+<main>
+<div class="between"><h1></h1><span id="progress"></span></div>
+<section id="compose">
+<textarea id="lines" rows="4" placeholder="写下画面描述，或粘贴多行提示词。每行生成一条任务。"></textarea>
+<div class="between"><div><select id="mode"></select><select id="ratio"><option>16:9</option><option>9:16</option></select></div>
+<div><input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden><button id="import">导入本地图片</button><button id="add">＋ 添加到列表</button></div></div>
+</section>
+<div class="between toolbar"><strong id="count"></strong><div id="actions"></div></div>
+<div id="cards"></div>
+</main>
+<dialog id="drawer"><div class="between"><h2>设置</h2><button onclick="this.closest('dialog').close()">完成</button></div>
+<label>浏览器账号配置</label><div><select id="profiles"></select><button id="switch">切换</button></div>
+<div><input id="profile" placeholder="新配置名称"><button id="createProfile">新建</button></div>
+<p>更换配置前，请关闭独立浏览器窗口。</p>
+<label>任务间隔</label><select id="pace"><option value="稳健">稳健　25–45 秒</option><option value="标准">标准　15–35 秒</option><option value="快速">快速　8–18 秒</option></select>
+<label>页面适配</label><button id="check">检测当前页面</button><p id="report"></p><div id="adapt"></div><button id="save">保存并立即应用</button>
+<hr><button id="folder">打开输出目录</button></dialog>
+<dialog id="modal"></dialog><div id="toast" hidden></div><script src="/static/app.js"></script></html>

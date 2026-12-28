@@ -1,0 +1,23 @@
+{
+  "batch_id": "test_batch_001",
+  "save_screenshot": true,
+  "delay_range_seconds": [15, 35],
+  "tasks": [
+    {
+      "id": "clip_001",
+      "prompt": "A cinematic wide shot of a misty cyberpunk street at night, neon reflections on wet asphalt, slow dolly forward.",
+      "mode": "text_to_video",
+      "aspect_ratio": "16:9",
+      "reference_images": []
+    },
+    {
+      "id": "clip_002",
+      "prompt": "The character slowly turns around and looks into the camera, dramatic rim lighting, shallow depth of field.",
+      "mode": "frames_to_video",
+      "aspect_ratio": "16:9",
+      "reference_images": [
+        "examples/ref_frame_01.png"
+      ]
+    }
+  ]
+}

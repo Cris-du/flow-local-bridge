@@ -1,0 +1,54 @@
+# Flow-Local-Bridge 全局配置文件
+# 所有相对路径默认相对于项目根目录解析
+
+cdp:
+  # 严禁指向非本机地址，程序内部会硬校验仅允许 127.0.0.1 / localhost
+  endpoint: "http://127.0.0.1:9222"
+  connect_timeout_ms: 15000
+
+flow:
+  # 未找到已打开的 Flow 标签页时自动导航的默认入口
+  default_url: "https://labs.google/fx/tools/flow"
+  # 单条生成任务最大等待超时（秒）
+  task_timeout_seconds: 300
+  # 生成状态轮询间隔（秒）
+  poll_interval_seconds: 3.0
+  # 点击生成后等待“生成中”状态出现的超时（秒）
+  generation_start_timeout_seconds: 30
+  # 上传参考图后等待缩略图渲染完成的超时（秒）
+  upload_wait_timeout_seconds: 30
+  # 等待浏览器触发并完成下载的超时（秒）
+  download_timeout_seconds: 120
+  # 模式/画幅切换控件找不到时是否严格报错（首次校准阶段可先设为 false）
+  strict_option_selection: false
+
+humanize:
+  # 提示词输入方式：type（逐字模拟敲击）或 fill（聚焦后原生填值）
+  typing_mode: "type"
+  # 逐字输入单字符随机延时区间（毫秒）
+  typing_delay_ms_range: [20, 65]
+  # 常规交互步骤间随机微停顿（毫秒）
+  action_delay_ms_range: [300, 800]
+  # 批量队列任务间防风控随机休眠区间（秒）
+  inter_task_delay_seconds: [15, 40]
+
+queue:
+  # 普通网络/超时失败时的最大自动重试次数
+  max_retries: 2
+  # 重试前的随机退避等待区间（秒）
+  retry_backoff_seconds: [10, 20]
+  # 下载完成后是否默认保存当前页面截图留档
+  save_screenshot: true
+
+paths:
+  outputs_dir: "outputs"
+  logs_dir: "logs"
+  selectors_file: "config/selectors.json"
+
+server:
+  # 安全红线：仅允许绑定本机回环地址，严禁修改为 0.0.0.0
+  host: "127.0.0.1"
+  port: 8765
+
+logging:
+  level: "INFO"

@@ -1,0 +1,152 @@
+{
+  "_meta": {
+    "description": "Google Flow 页面元素选择器配置（多备选 Fallback Array）。严禁在 Python 代码中硬编码 DOM 选择器；前端改版后请运行 `python -m src.cli check-selectors --dump-dom` 按实际 DOM 更新本文件。",
+    "calibrated": false,
+    "schema_version": "1.0"
+  },
+  "url_patterns": [
+    "flow.google.com",
+    "labs.google/fx/tools/flow",
+    "labs.google/fx/zh/tools/flow"
+  ],
+  "login_url_patterns": [
+    "accounts.google.com",
+    "accounts.youtube.com"
+  ],
+  "prompt_input": [
+    "div[contenteditable='true'][role='textbox']",
+    "textarea[placeholder*='prompt' i]",
+    "textarea[placeholder*='describe' i]",
+    "textarea[placeholder*='video' i]",
+    "textarea[aria-label*='prompt' i]",
+    "textarea"
+  ],
+  "upload_image_input": [
+    "input[type='file'][accept*='image']",
+    "input[type='file']"
+  ],
+  "upload_image_trigger": [
+    "button[aria-label='上传']",
+    "button[aria-label*='add' i]",
+    "button[aria-label*='upload' i]",
+    "button[aria-label*='image' i]",
+    "button[aria-label*='frame' i]",
+    "button:has-text('Add image')",
+    "button:has-text('Upload')"
+  ],
+  "upload_preview_indicator": [
+    "img[src^='blob:']",
+    "img[src^='data:image']",
+    "[data-testid*='thumbnail']",
+    "[data-testid*='frame-preview']"
+  ],
+  "mode_selector": {
+    "trigger": [
+      "button[aria-label*='模式']",
+      "button[aria-label*='mode' i]",
+      "button[aria-haspopup='listbox']",
+      "button:has-text('Text to Video')",
+      "button:has-text('Frames to Video')"
+    ],
+    "options": {
+      "text_to_video": [
+        "text=/^(制作视频|文生视频)$/i",
+        "[role='option']:has-text('Text to Video')",
+        "[role='menuitem']:has-text('Text to Video')",
+        "button:has-text('Text to Video')"
+      ],
+      "frames_to_video": [
+        "text=/^(让图片动起来|首尾帧)$/i",
+        "[role='option']:has-text('Frames to Video')",
+        "[role='menuitem']:has-text('Frames to Video')",
+        "button:has-text('Frames to Video')"
+      ],
+      "ingredients_to_video": [
+        "text=/^(素材参考|参考素材)$/i",
+        "[role='option']:has-text('Ingredients to Video')",
+        "[role='menuitem']:has-text('Ingredients to Video')",
+        "button:has-text('Ingredients to Video')"
+      ],
+      "image": [
+        "text=/^(制作图片|Create Image|Create Images)$/i"
+      ],
+      "character": [
+        "text=/^(创建角色|Create Character)$/i"
+      ]
+    }
+  },
+  "aspect_ratio_selector": {
+    "trigger": [
+      "button[aria-label*='aspect' i]",
+      "button[aria-label*='ratio' i]",
+      "button:has-text('16:9')",
+      "button:has-text('9:16')",
+      "button:has-text('Landscape')",
+      "button:has-text('Portrait')"
+    ],
+    "options": {
+      "16:9": [
+        "[role='option']:has-text('16:9')",
+        "[role='menuitem']:has-text('16:9')",
+        "button:has-text('16:9')",
+        "[role='option']:has-text('Landscape')"
+      ],
+      "9:16": [
+        "[role='option']:has-text('9:16')",
+        "[role='menuitem']:has-text('9:16')",
+        "button:has-text('9:16')",
+        "[role='option']:has-text('Portrait')"
+      ],
+      "1:1": [
+        "[role='option']:has-text('1:1')",
+        "[role='menuitem']:has-text('1:1')",
+        "button:has-text('1:1')",
+        "[role='option']:has-text('Square')"
+      ]
+    }
+  },
+  "generate_button": [
+    "button[type='submit'][aria-label='开始生成']",
+    "button[aria-label*='generate' i]",
+    "button[aria-label*='create' i]",
+    "button[aria-label*='submit' i]",
+    "button:has-text('Generate')",
+    "button:has-text('Create')",
+    "button[type='submit']"
+  ],
+  "generating_indicator": [
+    "text=/正在生成|生成中|排队中/",
+    "[role='progressbar']",
+    "[aria-busy='true']",
+    "text=/generating|creating|rendering|queued/i",
+    "[data-testid*='loading']",
+    "[data-testid*='generating']"
+  ],
+  "download_button": [
+    "button[aria-label*='下载'], a[aria-label*='下载']",
+    "button[aria-label*='download' i]",
+    "a[aria-label*='download' i]",
+    "a[download]",
+    "button:has-text('Download')"
+  ],
+  "error_or_captcha_indicators": {
+    "captcha": [
+      "text=/人机验证|请完成验证|验证码|异常流量/",
+      "iframe[src*='recaptcha']",
+      "iframe[title*='reCAPTCHA' i]",
+      "text=/verify you are human|unusual traffic|complete the captcha/i"
+    ],
+    "quota": [
+      "text=/额度不足|已达上限|次数已用完|积分不足|请求过于频繁|稍后再试/",
+      "text=/out of credits|insufficient credits|quota exceeded|daily limit|usage limit|limit reached/i"
+    ],
+    "error": [
+      "text=/审核未通过|违反政策|不符合政策|生成失败|无法生成|网络错误|内容被拦截/",
+      "[role='alert']",
+      "text=/something went wrong|failed to generate|generation failed|policy violation|unable to generate/i"
+    ]
+  },
+  "result_preview": [
+    "video:visible"
+  ]
+}
