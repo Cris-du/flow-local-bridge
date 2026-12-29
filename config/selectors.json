@@ -14,6 +14,8 @@
     "accounts.youtube.com"
   ],
   "prompt_input": [
+    "div[role='textbox'][aria-label*='描述您的目标']",
+    "div[role='textbox'][aria-label*='制作广告']",
     "div[contenteditable='true'][role='textbox']",
     "textarea[placeholder*='prompt' i]",
     "textarea[placeholder*='describe' i]",
@@ -27,6 +29,7 @@
   ],
   "upload_image_trigger": [
     "button[aria-label='上传']",
+    "button[aria-label='在提示框中添加素材']",
     "button[aria-label*='add' i]",
     "button[aria-label*='upload' i]",
     "button[aria-label*='image' i]",
@@ -34,6 +37,8 @@
     "button:has-text('Add image')",
     "button:has-text('Upload')"
   ],
+  "upload_menu_trigger": ["button[aria-label='在提示框中添加素材']"],
+  "upload_menu_option": ["button[aria-label='上传']:visible", "[role='menuitem']:text-is('上传'):visible"],
   "upload_preview_indicator": [
     "img[src^='blob:']",
     "img[src^='data:image']",
@@ -123,6 +128,7 @@
     "[data-testid*='generating']"
   ],
   "download_button": [
+    "button[aria-label='下载']",
     "button[aria-label*='下载'], a[aria-label*='下载']",
     "button[aria-label*='download' i]",
     "a[aria-label*='download' i]",
@@ -146,7 +152,14 @@
       "text=/something went wrong|failed to generate|generation failed|policy violation|unable to generate/i"
     ]
   },
-  "result_preview": [
-    "video:visible"
-  ]
+  "result_preview": ["video:visible"],
+  "image_preview": ["img:visible"],
+  "sync": {
+    "projects_tab": "[role='tab']:visible,button:visible",
+    "project_link": "a[href^='/project/']:visible,a[href^='https://flow.google.com/project/']:visible",
+    "project_title": "h1:visible,h2:visible,h3:visible,h4:visible,[role='heading']:visible",
+    "download": "button[aria-label='下载']:visible,button[aria-label='Download' i]:visible",
+    "media": "video:visible,img:visible",
+    "parent": "xpath=.."
+  }
 }

@@ -13,13 +13,20 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import sys
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 import pytest
 from fastapi.testclient import TestClient
 
+from src import browser_manager, chrome_launcher as chrome, desktop_backend as desktop, flow_sync
 from src.chrome_launcher import check_cdp_status, extract_cdp_port, sanitize_profile_name
 from src.config_loader import (
     PROJECT_ROOT,
@@ -39,6 +46,7 @@ from src.models import (
     BatchConfig,
     SelectorCheckItem,
     SelectorCheckReport,
+    StudioProject,
     TaskItem,
     TaskResult,
     TaskStatus,
@@ -46,6 +54,31 @@ from src.models import (
 )
 from src.queue_runner import QueueRunner
 from src.server import LocalBridgeService, create_app, create_mcp_server
+
+
+@pytest.fixture(autouse=True)
+def isolated_profiles(tmp_path, monkeypatch):
+    """隔离所有桌面用例，绝不读取工作目录中的用户 Profile。"""
+    monkeypatch.setattr(chrome, "PROJECT_ROOT", tmp_path)
+    settings = load_settings()
+    settings.paths.logs_dir = str(tmp_path / "logs")
+    settings.paths.outputs_dir = str(tmp_path / "outputs")
+    monkeypatch.setattr(desktop, "load_settings", lambda *_: settings)
+
+
+@pytest.fixture
+def manager(monkeypatch):
+    current = DesktopStateManager()
+    monkeypatch.setattr(desktop, "require_profile_chrome", lambda _: 123)
+    # 状态机测试由用例逐次推进，禁止真实连接、启动 Chrome。
+    monkeypatch.setattr(current, "_start_login_watcher_async", lambda: None)
+    monkeypatch.setattr(current, "_probe_chrome", lambda *a, **kw: current.last_chrome_status)
+    monkeypatch.setattr(desktop, "launch_isolated_chrome", lambda **kw: pytest.fail("unexpected Chrome launch"))
+    monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: pytest.fail("unexpected CDP connection"))
+    try:
+        yield current
+    finally:
+        current.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +119,7 @@ def test_security_local_cdp_endpoint_validation() -> None:
 
 def test_default_configs_save_reload_and_sample_tasks(tmp_path: Path) -> None:
     settings = load_settings()
+    assert settings.flow.default_url == desktop.AppSettings().flow.default_url == "https://flow.google.com/"
     assert settings.cdp.endpoint == "http://127.0.0.1:9222"
     assert settings.server.host == "127.0.0.1"
 
@@ -96,6 +130,7 @@ def test_default_configs_save_reload_and_sample_tasks(tmp_path: Path) -> None:
     assert reloaded.flow.task_timeout_seconds == 360
 
     selectors = load_selectors(settings.paths.selectors_file)
+    assert {"flow.google.com", "labs.google/fx/tools/flow"}.issubset(selectors["url_patterns"])
     tmp_sel = tmp_path / "selectors.json"
     save_selectors(selectors, tmp_sel)
     reloaded_sel = load_selectors(tmp_sel)
@@ -298,6 +333,7 @@ def test_queue_runner_circuit_breaker_halts_immediately(
 def test_local_api_endpoints_and_serial_execution(tmp_path: Path) -> None:
     settings = load_settings()
     settings.paths.outputs_dir = str(tmp_path)
+    settings.paths.logs_dir = str(tmp_path / "logs")
     selectors = load_selectors(settings.paths.selectors_file)
     fake_driver = _FakeDriver(plan={"api_clip_1": ["ok"]})
 
@@ -341,6 +377,7 @@ def test_local_api_endpoints_and_serial_execution(tmp_path: Path) -> None:
 def test_mcp_server_builds_cleanly(tmp_path: Path) -> None:
     settings = load_settings()
     settings.paths.outputs_dir = str(tmp_path)
+    settings.paths.logs_dir = str(tmp_path / "logs")
     selectors = load_selectors(settings.paths.selectors_file)
     fake_driver = _FakeDriver(plan={})
     service = LocalBridgeService(
@@ -360,6 +397,11 @@ def test_desktop_webview_backend_serves_apple_ui_and_state() -> None:
         with TestClient(app) as client:
             r_home = client.get("/")
             assert r_home.status_code == 200
+            assert 'rel="icon" href="/favicon.ico"' in r_home.text
+            icon = client.get("/favicon.ico")
+            assert icon.status_code == 200
+            assert icon.content == (Path(__file__).resolve().parents[1] / "assets/app_icon.ico").read_bytes()
+            assert icon.content[:6] == bytes((0, 0, 1, 0, 7, 0))
             assert "登录 Google Flow" in r_home.text
 
             r_css = client.get("/static/styles.css")
@@ -395,6 +437,9 @@ def studio(tmp_path, monkeypatch):
     from src.studio import STUDIO_DELAYS
     monkeypatch.setitem(STUDIO_DELAYS, "标准", (0, 0))
     m = DesktopStateManager()
+    m.last_chrome_status.running = True
+    monkeypatch.setattr(m, "_probe_chrome", lambda *_: m.last_chrome_status)
+    monkeypatch.setattr(desktop, "require_profile_chrome", lambda _: 123)
     s = m.studio
     s.root = tmp_path
     s.command(dict(op="create", name="测试"))
@@ -524,8 +569,10 @@ def offline_edge():
 @pytest.fixture
 def offline_flow(offline_edge, monkeypatch, tmp_path):
     from src.browser_manager import BrowserManager
-    page = offline_edge.new_page()
-    page.context.set_offline(True)
+    context = offline_edge.new_context(offline=True, service_workers="block")
+    context.route("**/*", lambda r: r.fulfill(body="<main></main>", content_type="text/html"))
+    page = context.new_page()
+    page.goto(chrome.DEFAULT_FLOW_URL)
     page.set_content("""
         <div role="alert">生成失败</div>
         <button>制作视频</button><button>16:9</button>
@@ -550,9 +597,9 @@ def offline_flow(offline_edge, monkeypatch, tmp_path):
     settings.flow.generation_start_timeout_seconds = 1
     selectors = load_selectors(settings.paths.selectors_file)
     browser = BrowserManager(settings, selectors)
-    monkeypatch.setattr(browser, "ensure_flow_page", lambda: page)
+    monkeypatch.setattr(browser, "connect", lambda: SimpleNamespace(contexts=[context]))
     monkeypatch.setattr(browser, "human_pause", lambda *args: None)
-    driver = FlowDriver(browser, settings, selectors, interactive=False)
+    driver = FlowDriver(browser, settings, selectors, interactive=False, result_stable_seconds=0.25)
     task = TaskItem(id="offline", prompt="scene", extra_options={"studio": True})
 
     def execute():
@@ -648,3 +695,1222 @@ def test_offline_timeout_never_clicks_twice(offline_flow):
         execute()
     assert not err.value.allow_auto_retry
     assert page.evaluate("[sent,saved]") == [1, 0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows foreground policy")
+def test_cold_window_retry_stops_on_focus_change(monkeypatch):
+    import win32gui
+    import win32process
+
+    attempts = []
+    proc = SimpleNamespace(pid=321, poll=lambda: None)
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 42)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda _: (1, os.getpid()))
+    monkeypatch.setattr(chrome, "foreground_chrome", lambda pid: attempts.append(pid) or len(attempts) == 2)
+    chrome._foreground_on_start(proc)
+    assert attempts == [321, 321]
+
+    attempts.clear()
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId",
+                        lambda _: (1, os.getpid() + int(bool(attempts))))
+    chrome._foreground_on_start(proc)
+    assert attempts == [321]
+
+
+def test_temporary_session_write_failure_is_retried(manager, monkeypatch, tmp_path):
+    marker = tmp_path / "chrome_profile" / ".flow_session_meta.json"
+    status = manager.last_chrome_status
+    status.running = status.flow_tab_open = True
+    monkeypatch.setattr(manager, "_visible_identity", lambda: {"logged_in": True, "display_name": "模拟甲"})
+    with monkeypatch.context() as transient:
+        def locked(*args):
+            raise PermissionError("temporary")
+
+        transient.setattr(desktop.os, "replace", locked)
+        manager._observe_login(force=True)
+    assert manager.auth_state == "connected" and not list(marker.parent.iterdir())
+    status.running = status.flow_tab_open = False
+    manager._observe_login()
+    assert manager.auth_state == "saved" and desktop._read_session("default") == (True, "模拟甲")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Shell and WinForms")
+def test_hidden_window_properties_icons_and_shortcuts(tmp_path):
+    import clr
+    import win32con
+    import win32gui
+    from win32com.client import Dispatch
+    from win32com.propsys import propsys, pscon
+    from scripts.create_shortcut import create_shortcut
+    from src import app
+
+    clr.AddReference("System.Windows.Forms")
+    from System.Windows.Forms import Form
+    form = Form()
+    try:
+        window = SimpleNamespace(native=form)
+        app._bind_window_icons(window)
+        assert not form.Visible
+        hwnd = form.Handle.ToInt64()
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        values = {
+            pscon.PKEY_AppUserModel_ID: app.APP_ID,
+            pscon.PKEY_AppUserModel_RelaunchIconResource: f"{app.ICON_PATH},0",
+            pscon.PKEY_AppUserModel_RelaunchDisplayNameResource: app.APP_NAME,
+            pscon.PKEY_AppUserModel_RelaunchCommand:
+                f'"{PROJECT_ROOT / ".venv/Scripts/pythonw.exe"}" "{PROJECT_ROOT / "Flow-Local-Bridge.pyw"}"',
+        }
+        for key, expected in values.items():
+            assert store.GetValue(key).GetValue() == expected
+        for kind, handle in zip((win32con.ICON_BIG, win32con.ICON_SMALL), window._desktop_icons[1:]):
+            assert handle and win32gui.SendMessage(hwnd, win32con.WM_GETICON, kind, 0) == handle
+    finally:
+        form.Dispose()
+
+    folders = (tmp_path / "Desktop", tmp_path / "Programs")
+    create_shortcut(*folders)
+    for folder in folders:
+        path = folder / "Flow Local Bridge.lnk"
+        link = Dispatch("WScript.Shell").CreateShortcut(str(path))
+        assert Path(link.TargetPath) == PROJECT_ROOT / ".venv/Scripts/pythonw.exe"
+        assert link.Arguments == f'"{PROJECT_ROOT / "Flow-Local-Bridge.pyw"}"'
+        assert link.IconLocation.replace(", ", ",") == f"{app.ICON_PATH},0"
+        link_store = propsys.SHGetPropertyStoreFromParsingName(str(path), None, 0, propsys.IID_IPropertyStore)
+        assert link_store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue() == app.APP_ID
+        del link_store
+
+
+def test_login_button_states_and_error_toast(offline_edge):
+    page = offline_edge.new_page()
+    try:
+        page.context.set_offline(True)
+        ui = PROJECT_ROOT / "src/ui_web"
+        page.set_content((ui / "index.html").read_text(encoding="utf-8"))
+        page.add_style_tag(path=str(ui / "styles.css"))
+        page.evaluate("""() => {
+            window.session = {state:'disconnected'};
+            window.fetch = async url => url==='/studio'
+              ? {ok:true, json:async()=>({auth:session,rows:[],busy:false,projects:[],name:'',order:[]})}
+              : {ok:false, status:500, json:async()=>({detail:'调试端口暂不可用，请重试'})};
+        }""")
+        page.add_script_tag(path=str(ui / "app.js"))
+        for state, label in [
+            ("disconnected", "登录 Google Flow"), ("waiting_login", "请在浏览器完成登录"),
+            ("connected", "已连接 Flow"), ("saved", "已登录 · 点击打开 Flow"),
+        ]:
+            page.evaluate("s => {session.state=s;return refresh()}", state)
+            assert page.locator("#login").get_attribute("data-state") == state
+            assert page.locator("#login span").text_content() == label
+        assert "关闭网页不会退出账号" in page.locator("#login").get_attribute("title")
+        page.evaluate("() => {session.display_name='模拟甲';return refresh()}")
+        assert page.locator("#login span").text_content() == "模拟甲"
+        page.locator("#login").click()
+        page.locator("#toast").wait_for(state="visible", timeout=2000)
+        assert page.locator("#toast").text_content() == "调试端口暂不可用，请重试"
+        assert page.locator("#login").is_enabled()
+    finally:
+        page.close()
+
+
+@pytest.fixture
+def offline_settings(offline_edge):
+    page = offline_edge.new_page(offline=True, service_workers="block")
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    ui = PROJECT_ROOT / "src/ui_web"
+    try:
+        page.set_content((ui / "index.html").read_text(encoding="utf-8"))
+        page.add_style_tag(path=str(ui / "styles.css"))
+        page.evaluate("""() => {
+            window.rejections=[]
+            window.addEventListener('unhandledrejection',e=>rejections.push(String(e.reason)))
+            window.calls=[]
+            window.mode='pending'
+            window.reply=data=>({ok:true,json:async()=>data})
+            window.failed={ok:false,status:503,json:async()=>({detail:'虚构状态暂不可用'})}
+            window.snapshot=(profile,profile_revision,name='')=>({
+                auth:{state:'disconnected',profiles:['default','other'],profile,profile_revision},
+                name,projects:name?[name]:[],rows:[],busy:false,order:[],pace:'标准'
+            })
+            window.current=snapshot('default',0,'虚构旧项目')
+            window.fetch=async(url,opts)=>{
+                calls.push([url,JSON.parse(opts.body||'{}')])
+                if(url==='/studio'){
+                    if(mode==='pending')return new Promise(resolve=>window.finishState=resolve)
+                    return mode==='failed'?failed:reply(current)
+                }
+                if(url==='/ui/api/selectors')return reply({selectors:{}})
+                if(url==='/ui/api/selectors/check')return new Promise(resolve=>window.finishCheck=resolve)
+                if(url==='/ui/api/auth/switch-profile'){
+                    await new Promise(resolve=>window.finishSwitch=resolve)
+                    window.current=snapshot('other',1)
+                    window.mode='failed'
+                    return reply({ok:true,profile:'other'})
+                }
+                throw Error('意外请求')
+            }
+        }""")
+        page.add_script_tag(path=str(ui / "app.js"))
+        yield page
+        assert not errors and not page.evaluate("rejections")
+    finally:
+        page.close()
+
+
+def test_settings_safe_before_first_state_and_after_failure(offline_settings):
+    page = offline_settings
+    for phase in ("pending", "failed"):
+        if phase == "failed":
+            page.evaluate("mode='failed';finishState(failed)")
+            page.wait_for_function("!polling && document.querySelector('#toast').textContent==='虚构状态暂不可用'")
+        page.locator("#settings").click()
+        assert "尚未就绪" in page.locator("#toast").inner_text()
+        for button in ("new", "login", "sync", "files"):
+            page.evaluate("id=>document.getElementById(id).dispatchEvent(new Event(id==='files'?'change':'click'))",
+                          button)
+        assert page.locator("dialog[open]").count() == 0
+        assert page.evaluate("calls.every(([url])=>url==='/studio')")
+    page.evaluate("() => {mode='ready';return refresh()}")
+    page.locator("#settings").click()
+    assert page.locator("#drawer").is_visible() and page.locator("#profiles").input_value() == "default"
+
+
+def test_switch_ignores_late_studio_and_selector_responses(offline_settings):
+    page = offline_settings
+    page.evaluate("mode='ready';finishState(reply(current))")
+    page.wait_for_function("!polling && state?.auth.profile==='default'")
+    page.locator("#settings").click()
+    page.locator("#check").click()
+    page.wait_for_function("!!window.finishCheck")
+    page.evaluate("() => {mode='pending';refresh();window.stale=finishState}")
+    page.locator("#profiles").select_option("other")
+    page.locator("#switch").click()
+    page.wait_for_function("!!window.finishSwitch")
+    page.locator("#drawer [aria-label='关闭设置']").click()
+    assert page.locator("#add").is_disabled() and page.locator("#new").is_disabled()
+    assert page.locator("#login").is_disabled() and page.locator("#sync").is_disabled()
+    page.evaluate("finishSwitch()")
+    page.wait_for_function("!working && !document.querySelector('#drawer').open")
+    assert page.evaluate("typeof state") == "undefined"
+    page.evaluate("""() => {
+        stale(reply(snapshot('default',0,'迟到旧项目')))
+        finishCheck(reply({critical_ok:true}))
+    }""")
+    page.locator("#settings").click()
+    assert "尚未就绪" in page.locator("#toast").inner_text()
+    assert "旧项目" not in page.locator("body").inner_text()
+    page.evaluate("() => {mode='ready';return refresh()}")
+    page.locator("#settings").click()
+    assert page.locator("#profiles").input_value() == "other"
+    assert page.locator("#report").text_content() == ""
+    requests = page.evaluate("calls.filter(([url])=>url.endsWith('/check')||url.endsWith('switch-profile'))")
+    assert len(requests) == 2
+    assert all(body["profile"] == "default" and body["profile_revision"] == 0 for _, body in requests)
+
+
+def test_only_visible_account_controls_can_confirm_login(offline_edge):
+    page = offline_edge.new_page()
+    try:
+        page.context.set_offline(True)
+        page.set_content('<button aria-label="Google Account: 模拟账号 (ignored@example.invalid)" hidden></button>')
+        assert not chrome.extract_visible_account_from_page(page)["logged_in"]
+        page.locator("button").evaluate("el => el.hidden=false")
+        assert chrome.extract_visible_account_from_page(page) == {"logged_in": True, "display_name": "模拟账号"}
+        page.locator("button").evaluate("el => el.setAttribute('aria-label', 'Google Account: ignored@example.invalid')")
+        assert chrome.extract_visible_account_from_page(page) == {"logged_in": True, "display_name": None}
+    finally:
+        page.close()
+
+
+def test_studio_wakes_saved_profile_before_worker(manager, monkeypatch):
+    from contextlib import nullcontext
+    from src import studio as module
+
+    events = []
+    manager._saved = True
+    manager.auth_state = "saved"
+    manager.studio.select("离线唤起", True)
+    row = manager.studio.add(2, "离线测试", "text_to_video", "16:9")
+
+    def execute(self, task, directory, screenshot):
+        events.append("worker")
+        path = directory / "offline.mp4"
+        path.write_bytes(b"offline")
+        return TaskResult(task_id=task.id, status=TaskStatus.COMPLETED, output_video_path=str(path))
+
+    monkeypatch.setattr(manager, "login_or_open_flow", lambda: events.append("open"))
+    monkeypatch.setattr(module, "BrowserManager", lambda *a, **kw: nullcontext(None))
+    monkeypatch.setattr(FlowDriver, "execute_task", execute)
+    manager.studio.generate(row)
+    assert events == ["open", "worker"]
+
+
+def test_cdp_loopback_bypasses_proxies_and_only_activates_flow(monkeypatch):
+    from urllib import request
+    calls, tabs = [], []
+    for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(key, "http://127.0.0.1:1")
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(request, "proxy_bypass", lambda _: False)
+    if sys.platform != "win32":
+        monkeypatch.setattr(chrome, "_listener_pid", lambda _: os.getpid())
+    monkeypatch.setattr(chrome, "_matches_profile_process", lambda pid, *_: pid == os.getpid())
+    monkeypatch.setattr(chrome, "foreground_chrome", lambda pid: pid == os.getpid())
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append((self.command, unquote(self.path)))
+            self.send_response(200)
+            self.end_headers()
+            result = tabs if self.path == "/json/list" else {"Browser": "offline"}
+            self.wfile.write(json.dumps(result).encode())
+
+        do_PUT = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_port}"
+            tabs.extend([
+                dict(type="page", id="other", url="https://example.invalid/?next=flow.google.com"),
+                dict(type="page", id="login", url="https://accounts.google.com/?next=https://flow.google.com/"),
+            ])
+            status = check_cdp_status(url)
+            assert status.running and status.login_tab_open and not status.flow_tab_open
+            assert chrome.activate_or_open_flow(status, chrome.DEFAULT_FLOW_URL)
+            assert calls == [("GET", "/json/version"), ("GET", "/json/list"), ("GET", "/json/activate/login")]
+            for address in ("https://flow.google.com/", "https://labs.google/fx/tools/flow/project/123"):
+                tabs[:] = [dict(type="page", id="flow", url=address)]
+                status = check_cdp_status(url)
+                assert status.flow_tab_open and not status.login_tab_open
+                assert chrome.activate_or_open_flow(status, chrome.DEFAULT_FLOW_URL)
+                assert calls[-1] == ("GET", "/json/activate/flow")
+            tabs.clear()
+            status = check_cdp_status(url.replace("127.0.0.1", "localhost"))
+            assert status.running and not status.flow_tab_open
+            assert chrome.activate_or_open_flow(status, chrome.DEFAULT_FLOW_URL)
+            assert calls[-1] == ("PUT", "/json/new?https://flow.google.com/")
+        finally:
+            httpd.shutdown()
+            thread.join(2)
+
+
+def test_playwright_loopback_exceptions_and_redacted_trace(monkeypatch, caplog):
+    monkeypatch.setattr(browser_manager, "require_profile_chrome", lambda _: 123)
+    monkeypatch.setattr(chrome, "_listener_pid", lambda _: 123)
+    monkeypatch.setenv("NO_PROXY", "internal.invalid")
+    monkeypatch.setenv("no_proxy", "internal.invalid")
+    steps = []
+
+    def verified(step):
+        for key in ("NO_PROXY", "no_proxy"):
+            rules = os.environ[key].split(",")
+            assert {"internal.invalid", "127.0.0.1", "localhost", "::1"}.issubset(rules)
+        steps.append(step)
+
+    def connect(*args, **kwargs):
+        verified("connect")
+        raise OSError("simulated failure ws://localhost:9222/private-path")
+
+    def start():
+        verified("start")
+        return SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=connect),
+                               stop=lambda: steps.append("stopped"))
+
+    monkeypatch.setattr(browser_manager, "sync_playwright", lambda: SimpleNamespace(start=start))
+    with caplog.at_level(logging.ERROR), pytest.raises(browser_manager.BrowserConnectionError):
+        browser_manager.BrowserManager(load_settings(), {}).connect()
+    assert steps == ["start", "connect", "stopped"]
+    assert "Traceback" in caplog.text and "OSError: simulated failure" in caplog.text
+    # Tracebacks include source lines, which must also be sanitized.
+    assert "private-path" not in caplog.text
+
+
+def test_login_click_does_not_wait_for_page_or_browser_lock(manager, monkeypatch):
+    events = []
+
+    def launch(**kwargs):
+        events.append(kwargs)
+        status = chrome.idle_chrome_status(kwargs["endpoint"], kwargs["profile_name"])
+        status.running = True
+        return status
+
+    monkeypatch.setattr(desktop, "launch_isolated_chrome", launch)
+    monkeypatch.setattr(manager, "_start_login_watcher_async", lambda: events.append("watch"))
+    with TestClient(create_desktop_fastapi(manager)) as client, manager._browser_lock:
+        result = client.post("/ui/api/auth/login").json()
+        assert result["ok"] and "已在电脑打开独立 Chrome" in result["message"]
+        assert events == [dict(endpoint="http://127.0.0.1:9222", start_url="https://flow.google.com/",
+                               profile_name="default", wait_ready_seconds=12.0), "watch"]
+        manager.last_chrome_status.running = True
+        monkeypatch.setattr(desktop, "activate_or_open_flow", lambda status, url: events.append("activate") or True)
+        assert client.post("/ui/api/auth/open-flow").json()["ok"]
+        assert events[2:] == ["activate", "watch"]
+        with manager._open_lock:
+            response = client.post("/ui/api/auth/login")
+        assert "正在打开" in response.json()["detail"]
+        assert not manager.busy_message
+
+
+def test_session_close_restart_reopen_switch_and_signout(manager, monkeypatch, tmp_path):
+    marker = tmp_path / "chrome_profile" / ".flow_session_meta.json"
+    observed = chrome.idle_chrome_status(manager.settings.cdp.endpoint, "default")
+    monkeypatch.setattr(manager, "_probe_chrome",
+                        lambda profile: observed if profile == "default" else
+                        chrome.idle_chrome_status(manager.settings.cdp.endpoint, profile))
+    identity = {"logged_in": False, "display_name": None}
+    monkeypatch.setattr(manager, "_visible_identity", lambda: identity)
+    with TestClient(create_desktop_fastapi(manager)) as client:
+        def verify(expected, name=None):
+            manager._observe_login(force=True)
+            for route in ("/studio", "/ui/api/state"):
+                auth = client.get(route).json()["auth"]
+                assert (auth["state"], auth["display_name"], auth["email"]) == (expected, name, None)
+
+        verify("disconnected")
+        observed.running = observed.flow_tab_open = True
+        verify("waiting_login")  # 仅命中公开 Flow 网址不能假定已登录
+        assert not marker.exists()
+        identity.update(logged_in=True, display_name="模拟甲", email="ignored@example.invalid")
+        verify("connected", "模拟甲")
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        assert set(data) == {"display_name", "logged_in", "updated_at"}
+        assert data["logged_in"] is True and data["display_name"] == "模拟甲"
+        verify("connected", "模拟甲")
+        assert json.loads(marker.read_text(encoding="utf-8")) == data
+        assert "模拟甲" not in str(manager.log_handler.snapshot())
+
+        observed.running = observed.flow_tab_open = False
+        verify("saved", "模拟甲")
+        restarted = DesktopStateManager()
+        try:
+            assert restarted.auth_state == "saved" and restarted.account_display_name == "模拟甲"
+        finally:
+            restarted.shutdown()
+
+        assert manager.switch_profile("isolated")["ok"]
+        verify("disconnected")
+        assert manager.switch_profile("default")["ok"]
+        verify("saved", "模拟甲")
+        launches = []
+
+        def launch(**kwargs):
+            launches.append(kwargs)
+            observed.running = observed.flow_tab_open = True
+            return observed
+
+        monkeypatch.setattr(desktop, "launch_isolated_chrome", launch)
+        assert client.post("/ui/api/auth/open-flow").json()["ok"]
+        assert launches[0]["profile_name"] == "default" and launches[0]["start_url"] == chrome.DEFAULT_FLOW_URL
+        verify("connected", "模拟甲")
+        assert not manager.switch_profile("other")["ok"]
+        observed.flow_tab_open = False
+        observed.login_tab_open = True
+        verify("waiting_login")
+        signed_out = json.loads(marker.read_text(encoding="utf-8"))
+        assert signed_out["logged_in"] is False and signed_out["display_name"] is None
+        observed.running = observed.login_tab_open = False
+        verify("disconnected")
+
+
+def test_passive_monitor_stops_and_never_writes_a_stale_profile(tmp_path, monkeypatch):
+    current = DesktopStateManager()
+    original = current.last_chrome_status
+    active = chrome.idle_chrome_status(current.settings.cdp.endpoint, "default")
+    active.running = active.flow_tab_open = True
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(desktop, "require_profile_chrome", lambda _: 123)
+
+    def identity():
+        entered.set()
+        release.wait(3)
+        return dict(logged_in=True, display_name="模拟旧窗口")
+
+    monkeypatch.setattr(current, "_visible_identity", identity)
+    monkeypatch.setattr(current, "_probe_chrome", lambda *_: original if entered.is_set() else active)
+    try:
+        current._start_login_watcher_async()
+        assert entered.wait(2)
+        worker = current._login_thread
+        assert current.switch_profile("different")["ok"]
+        assert current._login_thread is worker
+    finally:
+        release.set()
+        current.shutdown()
+    assert not worker.is_alive()
+    assert current.auth_state == "disconnected" and current.account_display_name is None
+    assert not list(tmp_path.rglob(".flow_session_meta.json"))
+
+
+def test_unmarked_default_rejects_foreign_and_unknown_cdp_owner(monkeypatch, tmp_path):
+    """另一进程即使有匹配的启动参数，也不能替实际的 9222 监听者通过检查。"""
+    from src import cli
+
+    manager = DesktopStateManager()
+    endpoint = manager.settings.cdp.endpoint
+    default = tmp_path / "chrome_profile"
+    other = default / "profiles" / "other"
+    refused = "请先关闭当前运行的其他账号独立 Chrome 窗口，再使用当前配置启动"
+    attempted = []
+
+    def unexpected(*_args, **_kwargs):
+        attempted.append("unexpected")
+        raise AssertionError("不应启动、接管、激活或提交")
+
+    def matches(pid, expected, port):
+        if pid == 303:
+            raise PermissionError("无法确认进程归属")
+        return port == 9222 and {101: default, 202: other}.get(pid) == expected
+
+    monkeypatch.setattr(chrome, "_listener_pid", lambda _: owner)
+    monkeypatch.setattr(chrome, "_matches_profile_process", matches)
+    monkeypatch.setattr(chrome, "_cdp_request", unexpected)
+    monkeypatch.setattr(desktop, "launch_isolated_chrome", unexpected)
+    monkeypatch.setattr(browser_manager, "sync_playwright", unexpected)
+    monkeypatch.setattr(FlowDriver, "execute_task", unexpected)
+    monkeypatch.setattr(FlowDriver, "check_selectors", unexpected)
+    monkeypatch.setattr(cli, "load_settings", lambda _: manager.settings)
+    monkeypatch.setattr(cli, "setup_logging", lambda _: manager.logger)
+    assert manager.active_profile == "default" and not manager._saved
+    manager.studio.select("隔离项目", True)
+    row = manager.studio.add(2, "离线", "text_to_video", "16:9")
+    run = dict(op="run", project=manager.studio.name, zone=2)
+    manager.add_task(desktop.AddTaskRequest(prompt="离线批次"))
+    routes = [
+        ("/studio", run), ("/studio", dict(run, id=row["id"])),
+        ("/ui/api/tasks/run-queue", {}), ("/ui/api/tasks/run-single", {"prompt": "离线"}),
+        ("/ui/api/selectors/check", {"dump_dom": False}),
+        ("/ui/api/auth/login", {}), ("/ui/api/auth/open-flow", {}),
+        ("/ui/api/auth/refresh-account", {}), ("/ui/api/service/toggle", {}),
+    ]
+    try:
+        with TestClient(create_desktop_fastapi(manager)) as client:
+            for owner in (202, 303):
+                for route, payload in routes:
+                    response = client.post(route, json=payload)
+                    assert response.is_error and refused in response.json()["detail"], route
+                    assert not manager._browser_lock.locked() and not manager._open_lock.locked()
+                assert not manager.studio.busy and row["status"] == "pending"
+                assert not manager.queue_running and len(manager.tasks) == 1
+                assert not manager.switch_profile("other")["ok"]
+                for call in (
+                    lambda: manager.studio.generate(row), manager._ensure_profile_browser,
+                    manager._observe_login, lambda: chrome.launch_isolated_chrome(endpoint),
+                    lambda: chrome.activate_or_open_flow(manager.last_chrome_status, chrome.DEFAULT_FLOW_URL),
+                    lambda: browser_manager.BrowserManager(manager.settings, {}, observe_only=True).connect(),
+                    lambda: cli.main(["check-selectors"]), lambda: cli.main(["single", "--prompt", "离线"]),
+                    lambda: cli.main(["run", "--input", "examples/sample_tasks.json"]),
+                ):
+                    with pytest.raises(chrome.ProfileOwnershipError, match=refused):
+                        call()
+
+                # REST 和 MCP 共享同一工作线程，拒绝发生在创建驱动之前。
+                with TestClient(create_app(manager.settings, manager.selectors)) as api:
+                    response = api.post("/api/v1/generate", json={"prompt": "离线", "wait": True})
+                    assert response.json()["status"] == "paused" and refused in response.json()["message"]
+                    api.post("/api/v1/generate", json={"id": "queued", "prompt": "离线", "wait": False})
+                    response = api.get("/api/v1/selectors/check")
+                    assert response.status_code == 503 and refused in response.json()["detail"]
+                    pending = api.get("/api/v1/status/queued").json()
+                    assert pending["status"] == "paused" and refused in pending["error_message"]
+
+            # 任务入队后端口换人，后台重查同样必须在真正调用驱动前终止。
+            owner = 101
+            reserve = manager._reserve_browser
+
+            def reserve_then_swap():
+                nonlocal owner
+                status = reserve()
+                owner = 202
+                return status
+
+            def offline_cdp(_endpoint, path, _timeout):
+                assert owner == 101
+                return b'{"Browser":"offline"}' if path == "version" else b'[]'
+
+            with monkeypatch.context() as race:
+                race.setattr(manager, "_reserve_browser", reserve_then_swap)
+                race.setattr(chrome, "_cdp_request", offline_cdp)
+                manager.studio.command(run)
+                manager.studio.worker.join(3)
+                assert not manager.studio.busy and refused in manager.studio.notice
+                assert row["attempt"] == 1 and row["status"] == "failed"
+
+            # 初始化 Playwright 期间换人时，连 connect_over_cdp 都不得调用。
+            owner = 101
+            stopped = []
+
+            def start_driver():
+                nonlocal owner
+                owner = 202
+                return SimpleNamespace(chromium=SimpleNamespace(connect_over_cdp=unexpected),
+                                       stop=lambda: stopped.append(True))
+
+            with monkeypatch.context() as race:
+                race.setattr(browser_manager, "sync_playwright", lambda: SimpleNamespace(start=start_driver))
+                with pytest.raises(chrome.ProfileOwnershipError, match=refused):
+                    browser_manager.BrowserManager(manager.settings, {}).connect()
+                assert stopped == [True]
+
+            # 长驻连接已经存在也不能跳过校验。非默认账号需使用实际选择的配置。
+            cached = browser_manager.BrowserManager(manager.settings, {})
+            cached._owner_pid = 101
+            cached._browser = SimpleNamespace(is_connected=lambda: True)
+            with pytest.raises(chrome.ProfileOwnershipError, match=refused):
+                cached.ensure_flow_page()
+            assert cached._browser is None
+            bound = browser_manager.ProfileSettings(**manager.settings.model_dump(), active_profile="other")
+            assert "active_profile" not in bound.model_dump()
+            cached = browser_manager.BrowserManager(bound, {})
+            cached._owner_pid = 202
+            cached._browser = SimpleNamespace(is_connected=lambda: True)
+            assert cached.connect() is cached._browser
+            bound.active_profile = "default"
+            with pytest.raises(chrome.ProfileOwnershipError, match=refused):
+                cached.connect()
+            assert not attempted and not list(tmp_path.rglob(".flow_session_meta.json"))
+    finally:
+        manager.shutdown()
+
+
+def test_login_tab_after_old_flow_clears_saved_profile(monkeypatch, tmp_path):
+    tabs = [dict(type="page", id="old", url="https://flow.google.com/")]
+    owner = 101
+    monkeypatch.setattr(chrome, "_listener_pid", lambda _: owner)
+    monkeypatch.setattr(chrome, "_matches_profile_process", lambda *args: True)
+    monkeypatch.setattr(chrome, "_cdp_request", lambda *args: b'{"Browser":"offline"}')
+    monkeypatch.setattr(chrome, "_fetch_cdp_tabs", lambda *_: tabs)
+    desktop._save_session("default", True, "模拟旧账号")
+    desktop._save_session("other", True, "模拟其他账号")
+    current = DesktopStateManager()
+    try:
+        assert current.auth_state == "saved"
+        monkeypatch.setattr(current, "_visible_identity",
+                            lambda: dict(logged_in=True, display_name="模拟旧账号"))
+        current._observe_login()
+        assert current.auth_state == "connected"
+        tabs.append(dict(type="page", id="login", url="https://accounts.google.com/"))
+        monkeypatch.setattr(current, "_visible_identity", lambda: pytest.fail("不能读取旧 Flow 页的账号"))
+        with TestClient(create_desktop_fastapi(current)) as client:
+            for _ in range(2):
+                current._observe_login(force=True)
+                status = current.last_chrome_status
+                assert status.flow_tab_open and status.login_tab_open and status.target_id == "login"
+                for route in ("/studio", "/ui/api/state"):
+                    auth = client.get(route).json()["auth"]
+                    assert auth["state"] == "waiting_login" and auth["display_name"] is None
+                tabs.reverse()
+            marker = tmp_path / "chrome_profile" / ".flow_session_meta.json"
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            assert data["logged_in"] is False and data["display_name"] is None
+            assert desktop._read_session("other") == (True, "模拟其他账号")
+            owner = None
+            current._observe_login()
+            assert current.auth_state == "disconnected" and not current._saved
+    finally:
+        current.shutdown()
+
+
+def test_no_proxy_wildcard_preserved(monkeypatch):
+    from urllib.request import proxy_bypass_environment
+
+    # Windows 的 os.environ 不区分大小写，另用独立映射覆盖两种拼写同时存在的情形。
+    for rules in ({"NO_PROXY": "*"}, {"NO_PROXY": "elsewhere.invalid", "no_proxy": "  internal.invalid, * , localhost "}):
+        monkeypatch.setattr(browser_manager, "os", SimpleNamespace(environ=rules))
+        browser_manager._bypass_loopback_proxy()
+        assert rules["NO_PROXY"] == rules["no_proxy"] == "*"
+        assert proxy_bypass_environment("offline.invalid", {"no": rules["NO_PROXY"]})
+
+
+FAKE_ID = "12345678-1234-4abc-8abc-123456789abc"
+FAKE_PROJECT = "https://flow.google.com/project/" + FAKE_ID
+
+
+def remote(title="离线画册", profile="default"):
+    return StudioProject(title=title, remote_id=FAKE_ID, remote_url=FAKE_PROJECT,
+                         source="flow", remote_profile=profile)
+
+
+@pytest.mark.parametrize("existing_home", [False, True])
+def test_local_submission_uses_home_only(offline_flow, existing_home):
+    page, driver, execute = offline_flow
+    context = page.context
+    markup = page.content()
+    context.route("**/*", lambda r: r.fulfill(body=markup, content_type="text/html; charset=utf-8"))
+    page.goto(FAKE_PROJECT)
+    if existing_home:
+        home = context.new_page()
+        home.goto(chrome.DEFAULT_FLOW_URL)
+    driver.settings.flow.default_url = FAKE_PROJECT
+    driver.settings.flow.task_timeout_seconds = 6
+    result = execute()
+    assert result.status == TaskStatus.COMPLETED
+    # Edge 可能额外打开内置下载面板，仅统计业务页，并核实已有首页被原样复用。
+    assert [p for p in context.pages if p.url == FAKE_PROJECT] == [page]
+    assert page.url == FAKE_PROJECT and page.evaluate("[sent,saved]") == [0, 0]
+    assert page.locator("[role=textbox]").inner_text() == ""
+    root, = (p for p in context.pages if p.url == chrome.DEFAULT_FLOW_URL)
+    if existing_home:
+        assert root == home
+    assert root.url == chrome.DEFAULT_FLOW_URL and root.evaluate("[sent,saved]") == [1, 1]
+    assert root.locator("[role=textbox]").inner_text() == "scene"
+
+
+@pytest.mark.parametrize("stage", ["mode", "focus", "submit"])
+def test_local_redirect_blocks_input_or_submit(offline_flow, monkeypatch, stage):
+    page, driver, execute = offline_flow
+    page.evaluate("""() => {
+        window.modes=0
+        document.querySelector('button').addEventListener('click',()=>window.modes++)
+    }""")
+    assert page.evaluate("modes") == 0
+    if stage == "focus":
+        page.locator("[role=textbox]").evaluate(
+            "(el,url)=>el.addEventListener('focus',()=>history.replaceState({},'',url))", FAKE_PROJECT)
+    else:
+        def redirect_before_click(*delay):
+            if delay == (120, 320) and (stage == "mode" or page.locator("[role=textbox]").inner_text() == "scene"):
+                page.evaluate("url=>history.replaceState({},'',url)", FAKE_PROJECT)
+
+        monkeypatch.setattr(driver.browser, "human_pause", redirect_before_click)
+    with pytest.raises(flow_sync.SyncError, match="已跳转") as exc:
+        execute()
+    assert not exc.value.allow_auto_retry
+    assert page.url == FAKE_PROJECT and page.evaluate("[sent,saved]") == [0, 0]
+    assert page.evaluate("modes") == int(stage != "mode")
+    assert page.locator("[role=textbox]").inner_text() == ("scene" if stage == "submit" else "")
+
+
+@pytest.mark.parametrize("message,error", [
+    ("下载失败", DownloadFailedError), ("人机验证", CaptchaDetectedError), ("额度不足", QuotaExceededError),
+])
+def test_download_alert_continues_except_breakers(offline_flow, message, error):
+    page, driver, execute = offline_flow
+    driver.settings.flow.task_timeout_seconds = 6
+    page.evaluate("""message => {
+        window.clicks = [0,0,0]
+        document.querySelector('#submit').onclick = () => {
+            sent++
+            for(let i=0;i<3;i++){
+                const link = document.createElement('a')
+                link.href = 'data:text/plain,result'+i
+                link.download = 'result.mp4'
+                link.textContent = 'Download'
+                link.onclick = event => {
+                    clicks[i]++
+                    if(i!==1)return
+                    event.preventDefault()
+                    const alert=document.createElement('div')
+                    alert.setAttribute('role','alert')
+                    alert.textContent=message
+                    document.body.append(alert)
+                }
+                document.body.append(link)
+            }
+        }
+    }""", message)
+    with pytest.raises(error) as exc:
+        execute()
+    result = exc.value.partial_result
+    ordinary = error is DownloadFailedError
+    assert page.evaluate("[sent,clicks]") == [1, [1, 1, int(ordinary)]]
+    assert [Path(p).read_bytes() for p in result.output_paths] == (
+        [b"result0", b"result2"] if ordinary else [b"result0"])
+    if ordinary:
+        assert result.failed_downloads == 1 and not exc.value.allow_auto_retry
+
+
+def test_default_stability_captures_late_download_without_indicator(offline_flow, tmp_path):
+    page, fast_driver, _ = offline_flow
+    driver = FlowDriver(fast_driver.browser, fast_driver.settings, fast_driver.selectors, interactive=False)
+    assert 2 <= driver.result_stable_seconds <= 2.5
+    driver.settings.flow.task_timeout_seconds = 10
+    page.evaluate("""() => document.querySelector('#submit').addEventListener('click',()=>{
+        setTimeout(()=>{
+            const late=document.querySelector('a').cloneNode(true)
+            late.href='data:text/plain,late'
+            late.onclick=()=>window.saved++
+            document.body.append(late)
+        },2000)
+    })""")
+    task = TaskItem(id="staggered", prompt="scene", extra_options={"studio": True})
+    result = driver.execute_task(task, tmp_path, False)
+    assert page.evaluate("[sent,saved]") == [1, 2]
+    assert [Path(p).read_bytes() for p in result.output_paths] == [b"offline", b"late"]
+
+
+def test_studio_blank_edit_delete_and_skip_empty(studio):
+    s = studio
+    for zone in (1, 2, 1, 1):
+        s.command(dict(op="add_blank", zone=zone, project=s.name))
+    assert s.row("shot_001")["mode"] == "text_to_video"
+    with pytest.raises(ValueError, match="提示词"):
+        s.command(dict(op="run", zone=1, project=s.name))
+    assert not s.manager._browser_lock.locked()
+    s.command(dict(op="delete", id="image_002", project=s.name))
+    s.command(dict(op="add_blank", project=s.name))
+    s.command(dict(op="edit", project=s.name, id="image_004", prompt="雪山\n小屋", tag="场景"))
+    s.select(s.name, False)
+    assert s.row("image_004")["prompt"] == "雪山\n小屋"
+    s.generate = lambda row: fake_output(s, row)
+    studio_run(s, 1)
+    assert [r["id"] for r in s.data["rows"] if r["status"] == "done"] == ["image_004"]
+    ref = s.row("image_004")["versions"][0]["file"]
+    s.command(dict(op="edit", project=s.name, id="shot_001", mode="frames_to_video", refs=[ref]))
+    with pytest.raises(ValueError, match="解除挂载"):
+        s.command(dict(op="delete", id="image_004", project=s.name))
+    s.command(dict(op="edit", project=s.name, id="image_004", prompt=""))
+    assert s.media(ref).exists() and not s.row("image_004")["prompt"]
+
+
+def test_flow_merge_preserves_local_and_profile_isolation(studio, monkeypatch):
+    s, m = studio, studio.manager
+    s.add(1, "本地", "image", "16:9")
+    s.save()
+    local = s.folder / "project_state.json"
+    before = local.read_bytes()
+    assert s.merge_projects([remote(s.name), remote(s.name)])["added"] == 1
+    assert len(s.projects()) == 2 and local.read_bytes() == before
+    name = next(p["name"] for p in s.project_list() if p["source"] == "flow")
+    s.select(name, False)
+    for directory in ("01_images", "02_videos", "03_selected"):
+        assert (s.folder / directory).is_dir()
+    s.command(dict(op="add_blank", project=s.name))
+    assert s.merge_projects([remote("改名/不会改变目录")])["added"] == 0
+    assert s.snapshot()["title"] == "改名/不会改变目录"
+    s.select(name, False)
+    assert s.row("image_001") and s.data["remote_url"] == FAKE_PROJECT
+    m.last_chrome_status.running = False
+    monkeypatch.setattr(m, "_start_login_watcher_async", lambda: None)
+    assert m.switch_profile("other")["ok"]
+    assert s.name == "" and s.projects() == ["测试"]
+    with pytest.raises(chrome.ProfileOwnershipError):
+        s.select(name, False)
+    with pytest.raises(chrome.ProfileOwnershipError):
+        s.command(dict(op="select", name="测试", profile="default"))
+    assert s.merge_projects([remote(profile="other")])["added"] == 1
+    assert name not in s.projects() and len(s.projects()) == 2
+
+
+def test_invalid_project_urls_never_navigate(studio, monkeypatch):
+    m = studio.manager
+    monkeypatch.setattr(m, "_reserve_browser", lambda: pytest.fail("不应接管"))
+    for address in (
+        FAKE_PROJECT + "?q=1", FAKE_PROJECT + "#x", FAKE_PROJECT + "/more", FAKE_PROJECT + "\n",
+        FAKE_PROJECT.replace("https:", "http:"), FAKE_PROJECT.replace(".com/", ".com.invalid/"),
+        FAKE_PROJECT.replace(".com/", ".com:444/"), FAKE_PROJECT.replace(".com/", ".com@invalid/"),
+        FAKE_PROJECT.replace("/project/", "/../project/"), FAKE_PROJECT[:-1], "/project/" + FAKE_ID,
+    ):
+        with pytest.raises(ValueError):
+            TaskItem(id="x", prompt="离线", remote_url=address)
+        with pytest.raises(ValueError):
+            studio.command(dict(op="sync_project_media", project=studio.name, remote_url=address))
+    with pytest.raises(ValueError):
+        studio.binding(dict(remote().model_dump(), remote_id="other"))
+    with pytest.raises(ValueError):
+        studio.binding(dict(remote().model_dump(), source="local"))
+
+
+def test_switch_clears_report_and_rejects_previous_profile_requests(manager, monkeypatch):
+    from contextlib import nullcontext
+    m, s = manager, manager.studio
+    name = "Flow-" + FAKE_ID
+    s.merge_projects([remote()])
+    s.select(name, False)  # 端口空闲，允许访问本配置的本地缓存。
+    row = s.add(1, "虚构内容", "image", "16:9")
+    version = fake_output(s, row)
+    row["versions"].append(version)
+    s.save()
+    with TestClient(create_desktop_fastapi(m)) as client:
+        scope = dict(profile="default", profile_revision=0)
+        params = dict(project=name, file=version["file"], profile_revision=0)
+        assert client.get("/media", params=params).content == "虚构内容".encode()
+        m.last_chrome_status.running = True
+        with monkeypatch.context() as fake:
+            fake.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(None))
+            fake.setattr(FlowDriver, "check_selectors", lambda *a, **kw: SelectorCheckReport(
+                page_url=FAKE_PROJECT, page_title="旧账号检测", dom_hints=[{"text": "虚构提示"}]))
+            assert client.post("/ui/api/selectors/check", json=scope).status_code == 200
+        assert client.get("/ui/api/state").json()["selector_report"]["page_url"] == FAKE_PROJECT
+        m.last_chrome_status.running = False
+        m.busy_message = "旧账号检测"
+        switch = "/ui/api/auth/switch-profile"
+        assert client.post(switch, json=dict(profile_name="other", **scope)).json()["ok"]
+        snapshot = client.get("/ui/api/state")
+        assert m.last_selector_report is None and not m.busy_message
+        assert snapshot.json()["selector_report"] is None
+        assert all(value not in snapshot.text for value in [FAKE_PROJECT, "旧账号检测", "虚构提示"])
+        current = client.get("/studio").json()
+        assert not current["name"] and name not in current["projects"]
+        assert current["auth"]["profile_revision"] == 1
+        assert client.get("/media", params=params).status_code == 404
+        assert client.post("/studio", json=dict(op="select", name=name)).status_code == 400
+        for op in ("select", "open", "open_project", "sync_projects", "sync_project_media", "run", "export"):
+            response = client.post("/studio", json=dict(op=op, project=name, name=name, zone=1, **scope))
+            assert response.status_code == 400 and "其他账号" in response.json()["detail"]
+        # 切回同名配置后，也不能执行第一次切换前的在途请求。
+        assert client.post(switch, json=dict(profile_name="default")).json()["ok"]
+        s.select(name, False)
+        assert client.get("/media", params=params).status_code == 404
+        assert client.get("/media", params=dict(params, profile_revision=2)).status_code == 200
+        assert client.post("/studio", json=dict(op="sync_projects", **scope)).status_code == 400
+        assert client.post(switch, json=dict(profile_name="other", **scope)).status_code == 400
+        assert client.post("/ui/api/auth/open-flow", json=scope).status_code == 400
+        assert client.post("/ui/api/selectors/check", json=scope).status_code == 503
+        assert m.last_selector_report is None and not m._browser_lock.locked()
+
+
+def test_selector_check_revalidates_after_switch_before_reservation(manager, monkeypatch):
+    reserve = manager._reserve_browser
+
+    def switch_before_lock():
+        assert manager.switch_profile("other")["ok"]
+        assert manager.switch_profile("default")["ok"]
+        manager.last_selector_report = {"page_title": "新检测"}
+        manager.busy_message = "新状态"
+        return reserve()
+
+    monkeypatch.setattr(manager, "_reserve_browser", switch_before_lock)
+    with pytest.raises(chrome.ProfileOwnershipError):
+        manager.check_selectors(dump_dom=False)
+    assert manager.last_selector_report == {"page_title": "新检测"}
+    assert manager.busy_message == "新状态" and not manager._browser_lock.locked()
+
+
+def test_cloud_selection_open_export_and_run_reject_unverified_listener(manager, monkeypatch):
+    s = manager.studio
+    s.select("本地", True)
+    s.merge_projects([remote()])
+    name = "Flow-" + FAKE_ID
+    manager.last_chrome_status.running = True
+
+    def refuse(_):
+        raise chrome.ProfileOwnershipError()
+
+    monkeypatch.setattr(desktop, "require_profile_chrome", refuse)
+    monkeypatch.setattr(os, "startfile", lambda *_: pytest.fail("不应打开目录"))
+    with pytest.raises(chrome.ProfileOwnershipError):
+        s.command(dict(op="select", name=name))
+    assert s.name == "本地"
+    manager.last_chrome_status.running = False
+    s.select(name, False)
+    row = s.add(1, "虚构画面", "image", "16:9")
+    manager.last_chrome_status.running = True
+    for op in ("open", "export", "run", "open_project", "sync_projects", "sync_project_media"):
+        with pytest.raises(chrome.ProfileOwnershipError):
+            s.command(dict(op=op, project=name, zone=1))
+        assert not manager._browser_lock.locked() and not s.busy and not s.syncing
+        assert row["status"] == "pending"
+
+
+def test_sync_rejects_foreign_listener_and_revalidates(studio, monkeypatch):
+    s, m = studio, studio.manager
+    s.merge_projects([remote()])
+    s.select("Flow-" + FAKE_ID, False)
+    monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: pytest.fail("不应连接"))
+    with TestClient(create_desktop_fastapi(m)) as client:
+        for op in ("sync_projects", "sync_project_media", "open_project"):
+            for allowed_checks in (0, 1):
+                checks = []
+
+                def check(status):
+                    if len(checks) >= allowed_checks:
+                        raise chrome.ProfileOwnershipError()
+                    checks.append(1)
+                    return 123
+
+                monkeypatch.setattr(desktop, "require_profile_chrome", check)
+                res = client.post("/studio", json=dict(op=op, project=s.name))
+                assert res.status_code == 400 and "其他账号" in res.json()["detail"]
+                assert not m._browser_lock.locked() and not s.syncing
+
+
+def test_offline_sync_visible_projects_and_downloads(studio, offline_edge, monkeypatch, tmp_path):
+    """所有导航只在隔离的离线浏览器内由内存响应供给，禁止访问真实服务。"""
+    from contextlib import nullcontext
+    context = offline_edge.browser_type.launch_persistent_context(
+        tmp_path / "sync-browser", channel="msedge", headless=True,
+        args=["--disable-background-networking"], service_workers="block",
+    )
+    context.set_offline(True)
+    active = context.pages[0]
+    active.set_content("<input value='untouched'>")
+    home = f"""
+        <button role="tab" onclick="document.querySelector('main').hidden=false">项目</button>
+        <main hidden>
+        <a href="/project/{FAKE_ID}"><h3>离线云项目</h3></a>
+        <a href="{FAKE_PROJECT}">重复</a>
+        <a href="{FAKE_PROJECT}?other">错误地址</a>
+        <a href="https://flow.google.com.invalid/project/{FAKE_ID}">外部</a>
+        </main>"""
+    project = """
+        <script>
+        function save(name, text) {
+            const el = document.createElement("a")
+            el.download=name
+            el.href="data:application/octet-stream;base64,"+text
+            el.click()
+        }
+        </script>
+        <article><img width="40" height="40"><button aria-label="下载"
+          onclick="save('a.png','iVBORw0KGgo=')">下载</button></article>
+        <article><img width="40" height="40"><button aria-label="下载"
+          onclick="save('a.png','iVBORw0KGgo=')">下载</button></article>
+        <article><video></video><button aria-label="Download"
+          onclick="save('b.mp4','AAAAHGZ0eXBpc29t')">Download</button></article>
+        <article><img width="40" height="40"><button aria-label="下载"
+          onclick="save('invalid.txt','YQ==')">下载</button></article>
+        <article><img width="40" height="40"><button aria-label="下载"
+          onclick="save('invalid.png','YQ==')">下载</button></article>
+        <button type="submit" aria-label="开始生成" onclick="alert('禁止提交')">生成</button>"""
+    routes = {chrome.DEFAULT_FLOW_URL: home, FAKE_PROJECT: project}
+    visited = []
+
+    def fulfill(route):
+        visited.append(route.request.url)
+        route.fulfill(body=routes.get(route.request.url, ""), content_type="text/html; charset=utf-8")
+
+    context.route("**/*", fulfill)
+    s, m = studio, studio.manager
+    browser = browser_manager.BrowserManager(m.settings, m.selectors)
+    monkeypatch.setattr(browser, "connect", lambda: context.browser)
+    monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(browser))
+    try:
+        assert s.command(dict(op="sync_projects")) == {"added": 1, "found": 1}
+        s.select("Flow-" + FAKE_ID, False)
+        assert s.data["title"] == "离线云项目"
+        first = s.command(dict(op="sync_project_media", project=s.name))
+        assert first == dict(saved=2, skipped=1, failed=2, limit=flow_sync.MAX_MEDIA)
+        second = s.command(dict(op="sync_project_media", project=s.name))
+        assert second["saved"] == 0 and second["skipped"] == 3 and len(s.data["rows"]) == 2
+        assert s.media(s.row("image_001")["versions"][0]["file"]).suffix == ".png"
+        assert s.media(s.row("shot_001")["versions"][0]["file"]).suffix == ".mp4"
+        assert set(visited) <= set(routes)
+        # Edge 自行打开内置下载浮层，该浮层不是同步创建的业务页，不能主动关闭。
+        assert [p for p in context.pages if p.url != "edge://downloads-hub/"] == [active]
+        assert active.locator("input").input_value() == "untouched"
+        routes[FAKE_PROJECT] = "<script>history.replaceState({},'', '/other')</script>"
+        with pytest.raises(ValueError, match="已跳转"):
+            s.command(dict(op="sync_project_media", project=s.name))
+        assert [p for p in context.pages if p.url != "edge://downloads-hub/"] == [active]
+        assert not s.syncing and not m._browser_lock.locked()
+        routes[FAKE_PROJECT] = "<main>离线预览</main>"
+        for _ in range(2):
+            s.command(dict(op="open_project", project=s.name))
+        assert len([p for p in context.pages if p.url == FAKE_PROJECT]) == 1
+        assert active.locator("input").input_value() == "untouched"
+        assert set(visited) <= set(routes)
+    finally:
+        context.close()
+
+
+def test_bound_project_redirect_blocks_generation(studio, offline_edge, monkeypatch):
+    from contextlib import nullcontext
+    from src import studio as module
+    browser = browser_manager.BrowserManager(studio.manager.settings, studio.manager.selectors)
+    visited = []
+
+    def fulfill(route):
+        visited.append(route.request.url)
+        route.fulfill(body="""<button>制作视频</button><button>16:9</button>
+            <div role="textbox" aria-label="制作广告" contenteditable="true"
+              oninput="history.replaceState({},'', '/other')"></div>
+            <button type="submit" aria-label="开始生成" onclick="window.sent++">生成</button>
+            <script>window.sent = 0</script>""", content_type="text/html; charset=utf-8")
+
+    with offline_edge.new_context(offline=True, service_workers="block") as context:
+        context.route("**/*", fulfill)
+        original = context.new_page()
+        original.set_content("<script>window.sent = 0</script>")
+        monkeypatch.setattr(browser, "connect", lambda: SimpleNamespace(contexts=[context]))
+        monkeypatch.setattr(browser, "human_pause", lambda *args: None)
+        monkeypatch.setattr(module, "BrowserManager", lambda *a, **kw: nullcontext(browser))
+        studio.merge_projects([remote()])
+        studio.select("Flow-" + FAKE_ID, False)
+        row = studio.add(2, "离线", "text_to_video", "16:9")
+        studio.manager._reserve_browser()
+        studio.run([row])
+        assert visited == [FAKE_PROJECT]
+        assert original.evaluate("sent") == context.pages[-1].evaluate("sent") == 0
+        assert row["attempt"] == 1 and "已跳转" in row["error"]
+
+
+def test_offline_upload_menu(offline_flow, tmp_path):
+    page, driver, _ = offline_flow
+    page.set_content("""
+        <button aria-label="在提示框中添加素材" onclick="upload.hidden=false">添加素材</button>
+        <button aria-label="上传" id="upload" hidden onclick="pick()">上传</button>
+        <script>
+        function pick() {
+            const input = document.createElement('input')
+            input.type = 'file'
+            input.onchange = () => {
+                const preview = document.createElement('div')
+                preview.dataset.testid = 'thumbnail'
+                preview.textContent = input.files[0].name
+                document.body.append(preview)
+            }
+            input.click()
+        }
+        </script>""")
+    image = tmp_path / "offline.png"
+    page.locator("button").first.screenshot(path=image)
+    driver.settings.flow.upload_wait_timeout_seconds = 3
+    driver._upload_reference_images(page, [str(image)])
+    assert page.locator("[data-testid=thumbnail]").inner_text() == image.name
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_multi_result_capture_and_archive_without_resubmit(studio, offline_flow, monkeypatch, partial):
+    from contextlib import nullcontext
+    from src import studio as module
+    page, driver, _ = offline_flow
+    s = studio
+    driver.settings.flow.task_timeout_seconds = 6
+    page.evaluate("""partial => {
+        document.querySelector("button").textContent = "制作图片"
+        document.querySelector("[role=textbox]").setAttribute("aria-label", "描述您的目标")
+        window.clicks = [0,0,0,0]
+        function add(i) {
+            const el=document.createElement('a')
+            el.download=partial && i===2 ? 'wrong.txt' : 'result.png'
+            el.href='data:text/plain,version'+i
+            el.textContent='Download'
+            el.setAttribute('aria-label','下载')
+            el.onclick=()=>clicks[i]++
+            const img=document.createElement('img')
+            img.width=48
+            img.height=48
+            img.style.background=['black','red','green','blue'][i]
+            document.body.append(img)
+            document.body.append(el)
+        }
+        add(0)
+        document.querySelector('#submit').onclick=()=>{
+            window.sent++
+            add(1)
+            setTimeout(()=>{add(2);add(3)},300)
+        }
+    }""", partial)
+    row = s.add(1, "离线画面", "image", "16:9")
+    # Playwright 同步对象只能在创建它的线程上使用，直接在该线程运行实际队列。
+    monkeypatch.setattr(module, "BrowserManager", lambda *a, **kw: nullcontext(driver.browser))
+    monkeypatch.setattr(module, "FlowDriver", lambda *a, **kw: driver)
+    s.manager._reserve_browser()
+    s.run([row])
+    assert page.evaluate("[sent,clicks]") == [1, [0, 1, 2 if partial else 1, 1]]
+    s.select(s.name, False)
+    stored = s.row(row["id"])
+    assert stored["attempt"] == 1 and stored["status"] == ("failed" if partial else "done")
+    if partial:
+        assert "保留 2" in stored["error"]
+    files = [s.media(v["file"]) for v in stored["versions"]]
+    assert all(s.media(v["shot"]).read_bytes().startswith(b"\x89PNG") for v in stored["versions"])
+    assert [p.read_bytes() for p in files] == [b"version1", *([] if partial else [b"version2"]), b"version3"]
+
+
+@pytest.mark.parametrize("width", [1020, 1280])
+def test_offline_studio_interactions_and_layout(manager, offline_edge, monkeypatch, width):
+    """真实 HTML、JS 与本地接口交互，页面请求仅可到本次隔离服务。"""
+    s = manager.studio
+    s.select("本地样片", True)
+    s.merge_projects([remote("离线云端演示")])
+    s.select("Flow-" + FAKE_ID, False)
+    for _ in range(2):
+        row = s.add(2, "离线演示", "text_to_video", "16:9")
+        for _ in range(3):
+            row["versions"].append(fake_output(s, row))
+        row["status"] = "done"
+    s.save()
+    runs, errors = [], []
+    monkeypatch.setattr(s, "start", lambda cmd: runs.append(s.row(cmd["id"])["prompt"]))
+    monkeypatch.setattr(s, "export", lambda: s.folder)
+    monkeypatch.setattr(os, "startfile", lambda *_: None)
+    server = desktop.DesktopLocalServer(manager)
+    url = server.start()
+    page = offline_edge.new_page(viewport={"width": width, "height": 840}, service_workers="block")
+    page.set_default_timeout(5000)
+    page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url + "/") else route.abort())
+    page.on("pageerror", lambda error: errors.append(error.name))
+
+    def click(selector):
+        page.locator(selector).first.click()
+        page.wait_for_function("!working")
+
+    def layout():
+        assert page.evaluate("""() => [document.documentElement, ...document.querySelectorAll(
+            '#workspace,header,#sidebar,.split,.editor,.params,.versions,.between,#actions,#addBar'
+        )].every(e => e.scrollWidth <= e.clientWidth + 1)""")
+        assert page.locator("#sidebar").bounding_box()["width"] == 252
+        assert page.locator("header").bounding_box()["height"] == 60
+
+    try:
+        page.goto(url)
+        page.locator("#syncMedia").wait_for()
+        page.wait_for_function("document.querySelector('.brand img').naturalWidth === 64")
+        click("#collapse")
+        assert not page.locator("#sidebar").is_visible()
+        click("#expand")
+        click("#add")
+        area = page.locator("#image_001 textarea")
+        assert area.evaluate("el => document.activeElement === el")
+        assert page.locator("[data-op=rerun]").is_disabled()
+        area.fill("离线\n多行")
+        click("[data-op=rerun]")
+        assert runs == ["离线\n多行"]
+        area.fill("保留草稿")
+        click("#add")
+        assert page.locator("#image_002 textarea").evaluate("el => document.activeElement === el")
+        assert s.row("image_001")["prompt"] == "保留草稿"
+        click("#image_002 [data-op=delete]")
+        click("#paste")
+        page.locator("#lines").fill("两行\n\n测试")
+        page.locator("#lines").press("Control+Enter")
+        page.locator("#modal").wait_for(state="hidden")
+        assert page.locator(".split").count() == 3
+        area.fill("切换前最新草稿")
+        click("[data-project='本地样片']")
+        assert not page.locator("#syncMedia").is_visible()
+        click("[data-project^='Flow-']")
+        assert area.input_value() == "切换前最新草稿"
+        page.locator("#files").set_input_files(dict(
+            name="模拟.png", mimeType="image/png",
+            buffer=page.locator("#sidebar .brand img").screenshot()
+        ))
+        page.locator(".art").wait_for()
+        click(".art")
+        assert page.locator("#modal img").is_visible()
+        click("#close")
+        layout()
+        click("[data-zone='2']")
+        click("[data-op=attach]")
+        click(".pick label")
+        click("#confirm")
+        assert s.row("shot_001")["mode"] == "ingredients_to_video"
+        assert page.locator(".refs img").count() == 1
+        layout()
+        click(".refs [data-op=remove]")
+        assert not s.row("shot_001")["refs"]
+        click("#add")
+        assert page.locator("#shot_003 textarea").evaluate("el => document.activeElement === el")
+        click("[data-zone='3']")
+        click("#shot_001 [data-index='1'] [data-op=choose]")
+        click("#shot_002 [data-op=choose]")
+        click("#shot_002 [data-op=up]")
+        assert s.data["order"] == ["shot_002", "shot_001"]
+        assert page.locator(".selected").count() == 2
+        layout()
+        click("[data-op=export]")
+        click("#shot_001 [data-op=back]")
+        assert page.locator("#shot_001 textarea").evaluate("el => document.activeElement === el")
+        click("#theme")
+        assert page.locator("html.dark").count() == 1
+        assert not errors
+    finally:
+        page.close()
+        server.stop()

@@ -9,26 +9,50 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import os
 import random
+import re
+import sys
 import time
+import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from playwright.sync_api import Browser, BrowserContext, Locator, Page, Playwright, sync_playwright
+from pydantic import Field
 
+from src.chrome_launcher import (
+    FLOW_PATTERNS, LOGIN_PATTERNS, BrowserConnectionError, LoginRequiredError,
+    ProfileOwnershipError, idle_chrome_status, matches_url, require_profile_chrome, require_same_listener,
+)
 from src.config_loader import (
     AppSettings,
+    DEFAULT_FLOW_URL,
     normalize_selector_list,
     validate_local_cdp_endpoint,
 )
 
 
-class BrowserConnectionError(RuntimeError):
-    """无法连接本地 Chrome CDP 调试端口时抛出。"""
+def _bypass_loopback_proxy() -> None:
+    """让随后启动的 Playwright 驱动继承回环例外，保留已有的代理配置。"""
+    rules = [rule.strip() for key in ("NO_PROXY", "no_proxy")
+             for rule in os.environ.get(key, "").split(",") if rule.strip()]
+    value = "*" if "*" in rules else ",".join(dict.fromkeys([*rules, "127.0.0.1", "localhost", "::1"]))
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = value
 
 
-class LoginRequiredError(RuntimeError):
-    """检测到页面停留在登录页且用户取消或非交互模式下无法继续时抛出。"""
+def _connection_trace(exc: Exception) -> str:
+    """保留调用链和异常类型，不记录浏览器调试地址、代理详情或请求头。"""
+    trace = "".join(traceback.format_exception(exc))
+    trace = re.sub(r"(?i)(?:https?|wss?)://\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b", "[地址]", trace)
+    return re.sub(r"(?im)^.*(?:authorization|cookie|token|password|proxy|@).*$", "[已隐藏]", trace)
+
+
+class ProfileSettings(AppSettings):
+    """内嵌 API 的运行时配置。账号选择不进入配置文件或响应。"""
+
+    active_profile: str = Field(exclude=True)
 
 
 class BrowserManager:
@@ -40,11 +64,17 @@ class BrowserManager:
         selectors: Dict[str, Any],
         logger: Optional[logging.Logger] = None,
         login_wait_callback: Optional[Callable[[str], bool]] = None,
+        *,
+        observe_only: bool = False,
+        profile_name: str = "default",
     ) -> None:
         self.settings = settings
         self.selectors = selectors
         self.logger = logger or logging.getLogger("flow_local_bridge.browser")
         self.login_wait_callback = login_wait_callback
+        self._observe_only = observe_only
+        self._profile_name = profile_name
+        self._owner_pid: Optional[int] = None
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
@@ -58,9 +88,17 @@ class BrowserManager:
     @property
     def page(self) -> Page:
         """返回当前已绑定的 Flow 页面实例。"""
-        if self._page is None or self._page.is_closed():
-            return self.ensure_flow_page()
-        return self._page
+        if self._page is not None:
+            self.connect()
+            if (self._page is not None and not self._page.is_closed()
+                    and (self._page.url == DEFAULT_FLOW_URL or self.is_login_page(self._page))):
+                return self._page
+        return self.ensure_flow_page()
+
+    def _current_profile(self) -> str:
+        if isinstance(self.settings, ProfileSettings):
+            return self.settings.active_profile
+        return self._profile_name
 
     def __enter__(self) -> "BrowserManager":
         self.connect()
@@ -70,76 +108,109 @@ class BrowserManager:
         self.disconnect()
 
     def connect(self) -> Browser:
-        """通过 CDP 接管已启动的本地 Chrome 实例。"""
+        """在首次连接、连接完成和复用连接时都确认当前端口所属的账号配置。"""
         endpoint = validate_local_cdp_endpoint(self.settings.cdp.endpoint)
-        if self._browser is not None and self._browser.is_connected():
-            return self._browser
-
-        self.logger.info("正在通过 CDP 连接本地 Chrome: %s", endpoint)
         try:
+            profile = self._current_profile()
+            status = idle_chrome_status(endpoint, profile)
+            if status.profile_name != profile:
+                raise ProfileOwnershipError()
+            owner = require_profile_chrome(status)
+            if self._browser is not None and self._browser.is_connected():
+                if owner != self._owner_pid or profile != self._current_profile():
+                    raise ProfileOwnershipError()
+                return self._browser
+            if self._playwright is not None:
+                self.disconnect()
+            self.logger.info("正在通过 CDP 连接本地 Chrome")
+            _bypass_loopback_proxy()
             self._playwright = sync_playwright().start()
-            self._browser = self._playwright.chromium.connect_over_cdp(
-                endpoint,
-                timeout=self.settings.cdp.connect_timeout_ms,
-            )
+            connect = self._playwright.chromium.connect_over_cdp
+            options = {}
+            timeout = self.settings.cdp.connect_timeout_ms
+            if self._observe_only:
+                timeout = min(timeout, 3000)
+                if "no_defaults" in inspect.signature(connect).parameters:
+                    options["no_defaults"] = True
+            # Playwright 驱动启动期间，用户可能关窗、切换账号或重新打开浏览器。
+            require_same_listener(endpoint, owner)
+            if profile != self._current_profile():
+                raise ProfileOwnershipError()
+            self._browser = connect(endpoint, timeout=timeout, **options)
+            if require_profile_chrome(status) != owner or profile != self._current_profile():
+                raise ProfileOwnershipError()
+            self._owner_pid = owner
+            if self._browser.contexts:
+                self._context = self._browser.contexts[0]
+            elif not self._observe_only:
+                self._context = self._browser.new_context(accept_downloads=True)
+        except BrowserConnectionError as exc:
+            self.disconnect()
+            # MCP 2 仅向调用方透传预期的工具错误。只标记固定的归属提示，
+            # 不向客户端暴露底层异常，也不让桌面启动依赖可选的 MCP SDK。
+            if isinstance(exc, ProfileOwnershipError) and "mcp.server.mcpserver.exceptions" in sys.modules:
+                from mcp.server.mcpserver.exceptions import ToolError
+
+                class ProfileToolError(ProfileOwnershipError, ToolError):
+                    pass
+
+                raise ProfileToolError() from exc
+            raise
         except Exception as exc:
+            self.logger.error("连接独立 Chrome 失败\n%s", _connection_trace(exc))
             self.disconnect()
             raise BrowserConnectionError(
-                f"无法连接本地 Chrome CDP ({endpoint})。请先点击桌面工具顶部的「启动独立 Chrome」按钮。"
-                f"原始错误: {exc}"
+                "无法连接独立 Chrome，请在桌面工具中重新打开 Flow 网页。"
             ) from exc
 
-        if self._browser.contexts:
-            self._context = self._browser.contexts[0]
-        else:
-            self._context = self._browser.new_context(accept_downloads=True)
-
-        self.logger.info("已成功接管本地 Chrome，当前标签页数量: %d", len(self._context.pages))
+        if self._context is not None:
+            self.logger.info("已成功接管本地 Chrome，当前标签页数量: %d", len(self._context.pages))
         return self._browser
 
     def disconnect(self) -> None:
         """仅断开 Playwright 客户端连接，不关闭用户手动启动的 Chrome 窗口。"""
+        self._owner_pid = None
         self._page = None
         self._context = None
         self._browser = None
         if self._playwright is not None:
             try:
                 self._playwright.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.logger.warning("断开浏览器连接失败\n%s", _connection_trace(exc))
             self._playwright = None
 
-    def _matches_any_pattern(self, url: str, patterns: List[str]) -> bool:
-        lowered = (url or "").lower()
-        return any(pattern.lower() in lowered for pattern in patterns)
+    def find_flow_page(self) -> Optional[Page]:
+        """后台观测只读现有 Flow 页面，不抢焦点、不新建标签页。"""
+        if self._context is None:
+            return None
+        patterns = normalize_selector_list(self.selectors.get("url_patterns")) or FLOW_PATTERNS
+        return next((page for page in self._context.pages
+                     if not page.is_closed() and matches_url(page.url, patterns)), None)
 
-    def ensure_flow_page(self) -> Page:
-        """查找已打开的 Google Flow 标签页；若未找到则新建标签页并导航至默认入口。"""
-        if self._browser is None or not self._browser.is_connected():
-            self.connect()
-        assert self._context is not None
+    def ensure_flow_page(self, *, for_inspection: bool = False) -> Page:
+        """本地生成只用规范首页。仅只读检测可匹配现有项目页，登录页始终优先。"""
+        context = self.connect().contexts[0]
 
-        url_patterns = normalize_selector_list(self.selectors.get("url_patterns", []))
-        for existing in self._context.pages:
-            if not existing.is_closed() and self._matches_any_pattern(existing.url, url_patterns):
-                self._page = existing
-                self.bring_to_front(self._page)
-                self.logger.info("复用已打开的 Google Flow 标签页")
-                return self._page
-
-        login_patterns = normalize_selector_list(
-            self.selectors.get("login_url_patterns", ["accounts.google.com"])
-        )
-        for existing in self._context.pages:
-            if not existing.is_closed() and self._matches_any_pattern(existing.url, login_patterns):
+        for existing in context.pages:
+            if not existing.is_closed() and self.is_login_page(existing):
                 self._page = existing
                 self.bring_to_front(self._page)
                 self.logger.warning("发现当前标签页停留在 Google 登录页")
                 return self._page
 
+        existing = self.find_flow_page() if for_inspection else next(
+            (p for p in context.pages if not p.is_closed() and p.url == DEFAULT_FLOW_URL), None
+        )
+        if existing is not None:
+            self._page = existing
+            self.bring_to_front(existing)
+            self.logger.info("复用已打开的 Google Flow 标签页")
+            return existing
+
         self.logger.info("未检测到已打开的 Flow 标签页，正在打开")
-        page = self._context.new_page()
-        page.goto(self.settings.flow.default_url, wait_until="domcontentloaded", timeout=60000)
+        page = context.new_page()
+        page.goto(DEFAULT_FLOW_URL, wait_until="domcontentloaded", timeout=60000)
         self._page = page
         self.bring_to_front(page)
         return page
@@ -157,10 +228,8 @@ class BrowserManager:
     def is_login_page(self, page: Optional[Page] = None) -> bool:
         """判断当前页面是否处于 Google 登录跳转页。"""
         target = page or self.page
-        login_patterns = normalize_selector_list(
-            self.selectors.get("login_url_patterns", ["accounts.google.com"])
-        )
-        return self._matches_any_pattern(target.url, login_patterns)
+        login_patterns = normalize_selector_list(self.selectors.get("login_url_patterns")) or LOGIN_PATTERNS
+        return matches_url(target.url, login_patterns)
 
     def ensure_logged_in(self, page: Optional[Page] = None, interactive: bool = True) -> None:
         """检查登录态；如未登录则触发 GUI 弹窗回调或交互提示，严禁自动触碰凭据。"""
@@ -185,7 +254,7 @@ class BrowserManager:
             input("完成登录并确认已进入 Flow 页面后，请按 Enter 键继续...")
         else:
             raise LoginRequiredError(
-                f"检测到页面跳转至登录页 ({target.url})。请在本地独立 Chrome 窗口中手动完成登录。"
+                "检测到页面跳转至登录页。请在本地独立 Chrome 窗口中手动完成登录。"
             )
 
         self.bring_to_front(target)
@@ -262,28 +331,42 @@ class BrowserManager:
                 continue
         return 0
 
-    def human_click(self, locator: Locator, timeout_ms: int = 10000) -> None:
+    def human_click(self, locator: Locator, timeout_ms: int = 10000, *,
+                    before_click: Optional[Callable[[], None]] = None) -> None:
         """通过 Playwright CDP 原生点击事件触发交互（保证 isTrusted=true）。"""
         locator.scroll_into_view_if_needed(timeout=timeout_ms)
         self.human_pause(120, 320)
+        if before_click:
+            before_click()
         locator.click(timeout=timeout_ms)
         self.human_pause()
 
-    def human_input_text(self, page: Page, locator: Locator, text: str) -> None:
+    def human_input_text(self, page: Page, locator: Locator, text: str, *,
+                         before_input: Optional[Callable[[], None]] = None) -> None:
         """清空输入框残留文本并执行拟人化原生输入。"""
         locator.scroll_into_view_if_needed(timeout=10000)
+        if before_input:
+            before_input()
         locator.click(timeout=10000)
         self.human_pause(100, 260)
 
+        if before_input:
+            before_input()
         page.keyboard.press("Control+A")
         self.human_pause(60, 140)
+        if before_input:
+            before_input()
         page.keyboard.press("Backspace")
         self.human_pause(120, 260)
 
+        if before_input:
+            before_input()
         if self.settings.humanize.typing_mode == "fill":
             try:
                 locator.fill(text)
             except Exception:
+                if before_input:
+                    before_input()
                 self._type_with_random_delay(page, text)
         else:
             self._type_with_random_delay(page, text)

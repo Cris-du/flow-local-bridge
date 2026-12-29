@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEFAULT_FLOW_URL = "https://flow.google.com/"
 
 REQUIRED_SELECTOR_KEYS = (
     "url_patterns",
@@ -74,7 +75,7 @@ class CDPSettings(BaseModel):
 class FlowSettings(BaseModel):
     """Google Flow 交互与超时配置。"""
 
-    default_url: str = "https://labs.google/fx/tools/flow"
+    default_url: str = DEFAULT_FLOW_URL
     task_timeout_seconds: int = Field(default=300, ge=10)
     poll_interval_seconds: float = Field(default=3.0, ge=0.5)
     generation_start_timeout_seconds: int = Field(default=30, ge=3)

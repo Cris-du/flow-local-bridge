@@ -1,26 +1,82 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Flow · 创作工作台</title><link rel="stylesheet" href="/static/styles.css">
-<header>
-<div><select id="projects" aria-label="切换项目"></select><button id="new">＋ 新建项目</button></div>
-<nav><button data-zone="1">1. 图片素材</button><button data-zone="2">2. 视频生成</button><button data-zone="3">3. 选片</button></nav>
-<div><button id="login">登录 Google Flow</button><button id="theme" title="切换深浅色">☾</button><button id="settings" title="设置">⚙</button></div>
-</header>
-<main>
-<div class="between"><h1></h1><span id="progress"></span></div>
-<section id="compose">
-<textarea id="lines" rows="4" placeholder="写下画面描述，或粘贴多行提示词。每行生成一条任务。"></textarea>
-<div class="between"><div><select id="mode"></select><select id="ratio"><option>16:9</option><option>9:16</option></select></div>
-<div><input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden><button id="import">导入本地图片</button><button id="add">＋ 添加到列表</button></div></div>
-</section>
-<div class="between toolbar"><strong id="count"></strong><div id="actions"></div></div>
-<div id="cards"></div>
-</main>
-<dialog id="drawer"><div class="between"><h2>设置</h2><button onclick="this.closest('dialog').close()">完成</button></div>
-<label>浏览器账号配置</label><div><select id="profiles"></select><button id="switch">切换</button></div>
-<div><input id="profile" placeholder="新配置名称"><button id="createProfile">新建</button></div>
-<p>更换配置前，请关闭独立浏览器窗口。</p>
-<label>任务间隔</label><select id="pace"><option value="稳健">稳健　25–45 秒</option><option value="标准">标准　15–35 秒</option><option value="快速">快速　8–18 秒</option></select>
-<label>页面适配</label><button id="check">检测当前页面</button><p id="report"></p><div id="adapt"></div><button id="save">保存并立即应用</button>
-<hr><button id="folder">打开输出目录</button></dialog>
-<dialog id="modal"></dialog><div id="toast" hidden></div><script src="/static/app.js"></script></html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flow · 创作工作台</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<aside id="sidebar" aria-label="项目边栏">
+  <div class="brand row">
+    <img src="/app-icon.png" alt="">
+    <strong>Flow 工作台</strong>
+    <button id="collapse" class="circle quiet" data-icon="sidebar" aria-label="收起边栏" title="收起边栏"></button>
+  </div>
+  <div class="projectActions">
+    <button id="new" class="primary" data-icon="plus">新建项目</button>
+    <button id="sync" data-icon="sync">同步 Flow 项目</button>
+  </div>
+  <div id="projects" aria-label="切换项目"></div>
+  <footer class="row">
+    <button id="login"><i></i><span>登录 Google Flow</span></button>
+    <button id="theme" class="circle quiet" title="切换深浅色" aria-label="切换深浅色" data-icon="moon"></button>
+    <button id="settings" class="circle quiet" title="设置" aria-label="设置" data-icon="gear"></button>
+  </footer>
+</aside>
+<div id="workspace">
+  <header>
+    <div class="row current">
+      <button id="expand" class="circle quiet" data-icon="sidebar" aria-label="展开边栏" title="展开边栏" hidden></button>
+      <h1>创作工作台</h1>
+      <button id="syncMedia" class="circle quiet" data-icon="sync" aria-label="同步该项目已有素材" title="同步该项目已有素材" hidden></button>
+      <button id="openProject" class="circle quiet" data-icon="external" aria-label="在浏览器中打开" title="在浏览器中打开" hidden></button>
+    </div>
+    <nav aria-label="工作分区">
+      <button data-zone="1" data-icon="image">1. 图片素材</button>
+      <button data-zone="2" data-icon="video">2. 视频生成</button>
+      <button data-zone="3" data-icon="star">3. 选片</button>
+    </nav>
+    <div class="row end">
+      <span id="progress" role="status"></span>
+      <div class="row" id="actions"></div>
+    </div>
+  </header>
+  <main>
+    <div class="between heading"><div><h2 id="sectionTitle"></h2><span id="count"></span></div><span id="saveState" role="status"></span></div>
+    <div id="notice" role="status" hidden></div>
+    <div id="cards"></div>
+    <div id="addBar" hidden>
+      <button id="add" data-icon="plus"><span>添加图片素材</span></button>
+      <button id="paste" data-icon="paste">批量粘贴多行</button>
+      <button id="import" data-icon="import">导入本地图片</button>
+      <input id="files" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+    </div>
+  </main>
+</div>
+<dialog id="drawer" aria-label="设置">
+  <div class="between"><h2>设置</h2><button class="circle" data-icon="close" title="关闭设置" aria-label="关闭设置" onclick="this.closest('dialog').close()"></button></div>
+  <section>
+    <h3>账号配置</h3>
+    <div class="row"><select id="profiles" aria-label="账号配置"></select><button id="switch">切换</button></div>
+    <div class="row"><input id="profile" placeholder="新配置名称"><button id="createProfile">新建</button></div>
+    <small>更换配置前，请关闭独立浏览器窗口。</small>
+  </section>
+  <section class="between">
+    <h3>防风控间隔</h3>
+    <select id="pace" aria-label="任务间隔"><option value="稳健">稳健　25–45 秒</option><option value="标准">标准　15–35 秒</option><option value="快速">快速　8–18 秒</option></select>
+  </section>
+  <section>
+    <div class="between"><h3>页面适配</h3><button id="check" data-icon="scan">检测当前页面</button></div>
+    <p id="report" role="status"></p>
+    <div id="adapt"></div>
+    <button id="save" data-icon="check">保存并立即应用</button>
+  </section>
+  <section class="between"><h3>本地输出</h3><button id="folder" data-icon="folder">打开输出目录</button></section>
+</dialog>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

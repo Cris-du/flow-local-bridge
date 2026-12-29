@@ -5,11 +5,42 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def project_id(url: str) -> str:
+    """仅接受 Flow 项目的完整规范地址，不解析重定向、查询串或相似域名。"""
+    match = re.fullmatch(
+        r"https://flow\.google\.com/project/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})",
+        url if isinstance(url, str) else "",
+    )
+    if not match:
+        raise ValueError("Flow 项目地址无效")
+    return match[1].lower()
+
+
+class StudioProject(BaseModel):
+    """旧版项目没有绑定字段，按本地项目处理。云端绑定不可拆分。"""
+
+    source: Literal["local", "flow"] = "local"
+    title: str = ""
+    remote_id: Optional[str] = None
+    remote_url: Optional[str] = None
+    remote_profile: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_binding(self) -> "StudioProject":
+        if self.source == "flow":
+            if not self.remote_profile or project_id(self.remote_url) != self.remote_id:
+                raise ValueError("Flow 项目绑定无效")
+        elif any(v is not None for v in (self.remote_id, self.remote_url, self.remote_profile)):
+            raise ValueError("本地项目不能指定云端地址")
+        return self
 
 
 def utc_now_iso() -> str:
@@ -47,6 +78,14 @@ class TaskItem(BaseModel):
     aspect_ratio: Optional[str] = Field(default="16:9", description="画幅比例，如 16:9、9:16、1:1")
     reference_images: List[str] = Field(default_factory=list, description="参考图或首尾帧本地路径列表")
     extra_options: Dict[str, Any] = Field(default_factory=dict, description="预留扩展参数")
+    remote_url: Optional[str] = None
+
+    @field_validator("remote_url")
+    @classmethod
+    def validate_remote_url(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            project_id(value)
+        return value
 
     @field_validator("id")
     @classmethod
@@ -126,6 +165,9 @@ class TaskResult(BaseModel):
     status: TaskStatus = TaskStatus.PENDING
     output_video_path: Optional[str] = None
     screenshot_path: Optional[str] = None
+    output_paths: List[str] = Field(default_factory=list)
+    screenshot_paths: List[Optional[str]] = Field(default_factory=list)
+    failed_downloads: int = 0
     attempts: int = 0
     started_at: Optional[str] = None
     finished_at: Optional[str] = None

@@ -8,7 +8,7 @@ cdp:
 
 flow:
   # 未找到已打开的 Flow 标签页时自动导航的默认入口
-  default_url: "https://labs.google/fx/tools/flow"
+  default_url: "https://flow.google.com/"
   # 单条生成任务最大等待超时（秒）
   task_timeout_seconds: 300
   # 生成状态轮询间隔（秒）
