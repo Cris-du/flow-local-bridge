@@ -370,7 +370,7 @@ class DesktopStateManager:
                     profile_name=profile, wait_ready_seconds=12.0,
                 )
                 if not status.running:
-                    raise RuntimeError("独立 Chrome 调试端口未就绪，请检查端口占用后重试。")
+                    raise BrowserConnectionError("独立 Chrome 调试端口未就绪。请先打开独立 Chrome，在 Flow 网页完成登录后重试")
                 self._validate_profile_status(status, profile)
                 message = "已在电脑打开独立 Chrome，请完成登录或直接使用"
             self._start_login_watcher_async()
@@ -543,10 +543,11 @@ class DesktopStateManager:
             if op != "sync_projects" and (not studio.name or studio.name != cmd.get("project")
                                           or binding.source != "flow"):
                 raise ValueError("请选择当前配置中的 Flow 项目")
-            self._reserve_browser()
+            status = self._reserve_browser()
             studio.syncing = True
         try:
-            if op == "open_project":
+            # 唤起会获取 _open_lock，必须先退出 studio.lock。启动后再次核验归属和登录页。
+            if not status.running:
                 self._ensure_profile_browser()
             status = self._checked_chrome(profile)
             if not status.running or status.login_tab_open:
@@ -556,7 +557,9 @@ class DesktopStateManager:
                 if op == "sync_projects":
                     projects = flow_sync.sync_projects(browser, profile)
                     browser.connect()
-                    return studio.merge_projects(projects)
+                    result = studio.merge_projects(projects)
+                    # 项目列表还保留旧缓存，自动选择只匹配本次实际读取的项目。
+                    return dict(**result, synced_ids=[p.remote_id for p in projects])
                 if op == "open_project":
                     page = flow_sync.project_page(browser, binding.remote_url)
                     browser.bring_to_front(page)

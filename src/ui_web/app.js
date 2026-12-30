@@ -78,14 +78,15 @@ function renderLogin(auth){
  const button=$('login')
  const labels={
   connected:auth.display_name||'已连接 Flow',
-  saved:auth.display_name||'已登录 · 点击打开 Flow',
+  saved:auth.display_name?'已登录 · 待唤起':'已保存登录 · 待唤起',
   waiting_login:'请在浏览器完成登录',
   disconnected:'登录 Google Flow'
  }
  button.querySelector('span').textContent=openingFlow?'正在打开…':labels[auth.state]||labels.disconnected
  button.dataset.state=auth.state
  button.disabled=openingFlow||state.busy
- button.title=auth.state==='saved'?'登录态已保存在本地，关闭网页不会退出账号；点击可随时重新打开，开始生成时也会自动唤起':button.textContent
+ button.title=auth.state==='saved'?(auth.display_name?auth.display_name+' · ':'')+
+  '登录态已保存在本地，关闭网页不会退出；点击打开 Flow，执行生成或同步时也会自动唤起':button.textContent
 }
 async function refresh(force=false){
  const token=++revision
@@ -138,12 +139,17 @@ async function act(op,fields={}){
  renderStatus()
  try{
   await saveEdits()
+  if(op==='sync_projects'||op==='sync_project_media')return await syncFlow(cmd)
   const result=await request('/studio',cmd)
   if(op==='create'||op==='select')zone=1
   await refresh(true)
   return result
  }catch(error){
-  if(!pending.size)await refresh(true)
+  if(!pending.size)await refresh(true).catch(()=>{}) // 保留原操作的失败原因
+  if(op==='sync_projects'||op==='sync_project_media'){
+   if(sameProfile(cmd))toast(error.message)
+   return
+  }
   throw error
  }finally{
   working=''
@@ -183,7 +189,7 @@ function sidebar(){
  const title=document.querySelector('h1')
  title.textContent=state.title||state.name||'创作工作台'
  title.title=title.textContent
- $('syncMedia').hidden=$('openProject').hidden=state.source!=='flow'
+ $('syncMedia').hidden=$('openProject').hidden=!state.name||state.source!=='flow'
 }
 function refreshRunButtons(){
  const rows=state.rows.filter(r=>r.zone===zone)
@@ -223,8 +229,11 @@ function render(){
  if(!pending.size)$('saveState').textContent=''
  $('actions').innerHTML=!state.name?'':state.busy?btn('stop','安全停止'):zone===3?btn('export','一键导出已选片段','primary'):btn('failed','重跑失败项')+btn('run','开始批量生成','primary')
  const emptyTitle=!state.name?'从一个项目开始':['','还没有图片素材','还没有镜头','等待第一版成片'][zone]
- const hint=!state.name?'从边栏选择、新建项目，或同步 Flow 中的项目。':['','在下方添加素材，或直接导入本地图片。','在下方添加镜头，填写提示词并挂载素材。','生成或同步视频后，在这里对比版本、选片和排序。'][zone]
- $('cards').innerHTML=rows.map(card).join('')||`<div class="empty"><div>${icon(!state.name?'folder':['','image','video','star'][zone])}</div><h2>${emptyTitle}</h2><p>${hint}</p></div>`
+ const cloud=state.name&&state.source==='flow'
+ const hint=!state.name?'从边栏选择、新建项目，或同步 Flow 中的项目。':cloud?'一键从 Flow 拉取此项目已有的图片与视频。':
+  ['','在下方添加素材，或直接导入本地图片。','在下方添加镜头，填写提示词并挂载素材。','生成或同步视频后，在这里对比版本、选片和排序。'][zone]
+ $('cards').innerHTML=rows.map(card).join('')||`<div class="empty"><div>${icon(!state.name?'folder':['','image','video','star'][zone])}</div>
+  <h2>${emptyTitle}</h2><p>${hint}</p>${cloud?btn('sync','同步此项目已有素材','primary'):''}</div>`
  lockControls()
  renderStatus()
 }
@@ -295,14 +304,66 @@ function collapse(hidden){
 }
 $('collapse').onclick=()=>collapse(true)
 $('expand').onclick=()=>collapse(false)
-$('sync').onclick=async()=>{
- const res=await act('sync_projects')
- if(res)toast(res.found?`已读取 ${res.found} 个项目，新增 ${res.added} 个`:'未找到可见的 Flow 项目，请确认已登录')
+function showSyncedMedia(result){
+ if(!result.saved)return
+ const visible=zone===3?state.rows.some(r=>r.zone===2&&r.versions.length):state.rows.some(r=>r.zone===zone)
+ if(visible)return
+ const next=result.saved_images?1:2
+ if(state.rows.some(r=>r.zone===next)){
+  zone=next
+  render()
+  $('workspace').scrollTop=0
+ }
 }
-$('syncMedia').onclick=async()=>{
- const res=await act('sync_project_media')
- if(res)toast(`新增 ${res.saved} 项，跳过 ${res.skipped} 项，失败 ${res.failed} 项。每次最多检查 ${res.limit} 项`)
+async function syncFlow(cmd){
+ // 列表、选择和下载共用一次操作锁，始终沿用点击时的配置和版本。
+ let target=state,summary='',result
+ const current=()=>state.name===target.name&&state.source==='flow'&&state.remote_id===target.remote_id&&
+  state.remote_profile===cmd.profile
+ try{
+  if(cmd.op==='sync_projects'){
+   const list=await request('/studio',cmd)
+   summary=`已同步 ${list.found} 个项目，新增 ${list.added} 个。`
+   await refresh(true)
+   if(!sameProfile(cmd))return
+   if(state.name!==cmd.project||state.source!==target.source||state.busy||state.syncing)throw Error('项目已切换或正忙，请稍后手动同步素材')
+   const syncedIds=Array.isArray(list.synced_ids)?list.synced_ids:[]
+   if(target.name&&target.source==='flow'){
+    if(!list.found||!syncedIds.includes(target.remote_id)){
+     return toast(summary+'当前选中的项目未在本次同步列表中，已保留当前选择。请切换项目或手动点「同步素材」。')
+    }
+   }else{
+    if(!list.found)return toast('未找到可见的 Flow 项目，请确认已登录')
+    target=state.project_list?.find(p=>p.source==='flow'&&p.remote_profile===cmd.profile&&syncedIds.includes(p.remote_id))
+    if(!target)throw Error('请从本次同步的 Flow 项目中选择一个项目')
+    await request('/studio',{...cmd,op:'select',name:target.name})
+    zone=1
+    await refresh(true)
+    if(!sameProfile(cmd))return
+    $('workspace').scrollTop=0
+   }
+  }
+  if(!target.name||!current()||state.busy||state.syncing)throw Error('当前项目已变更或正忙，请重新选择后同步素材')
+  result=await request('/studio',{...cmd,op:'sync_project_media',project:target.name,zone})
+ }catch(error){
+  if(sameProfile(cmd))throw Error(summary?summary+'素材同步未完成，'+error.message:error.message)
+  return
+ }
+ const counts=`当前项目新增 ${result.saved_images} 张图片、${result.saved_videos} 个视频，跳过 ${result.skipped} 项，失败 ${result.failed} 项。`
+ try{await refresh(true)}
+ catch(error){
+  if(sameProfile(cmd))toast(summary+counts+`刷新界面失败（${error.message}）。入库结果已保存，请稍后刷新查看。`)
+  return
+ }
+ if(!sameProfile(cmd)||!current())return
+ showSyncedMedia(result)
+ toast(summary+counts+(summary?'切换其他项目后可点「同步素材」拉取。':`每次最多检查 ${result.limit} 项。`))
 }
+$('sync').onclick=()=>{if(!locked())return act('sync_projects')}
+function syncMedia(){
+ if(!locked()&&state.name&&state.source==='flow')return act('sync_project_media')
+}
+$('syncMedia').onclick=syncMedia
 $('openProject').onclick=()=>act('open_project')
 document.querySelector('nav').onclick=e=>{const tab=e.target.closest('[data-zone]');if(tab)view(+tab.dataset.zone)}
 function focusRow(id){
@@ -392,6 +453,7 @@ $('cards').onchange=e=>{
 $('cards').onclick=async e=>{
  const b=e.target.closest('button')
  if(!b)return
+ if(b.dataset.op==='sync')return syncMedia()
  const op=b.dataset.op,id=b.closest('article').id,r=state.rows.find(x=>x.id===id),index=+b.closest('[data-index]')?.dataset.index
  if(op==='star')return update(id,{star:!r.star})
  if(op==='attach')return attach(r)

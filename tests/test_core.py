@@ -135,6 +135,9 @@ def test_default_configs_save_reload_and_sample_tasks(tmp_path: Path) -> None:
     save_selectors(selectors, tmp_sel)
     reloaded_sel = load_selectors(tmp_sel)
     assert "prompt_input" in reloaded_sel
+    assert {tile.strip() for tile in reloaded_sel["sync"]["media_tile"].split(",")} == {
+        "flow-video-tile", "flow-image-tile",
+    }
 
     with pytest.raises(ValueError):
         save_selectors({"url_patterns": ["labs.google"]}, tmp_sel)
@@ -796,14 +799,18 @@ def test_login_button_states_and_error_toast(offline_edge):
         page.add_script_tag(path=str(ui / "app.js"))
         for state, label in [
             ("disconnected", "登录 Google Flow"), ("waiting_login", "请在浏览器完成登录"),
-            ("connected", "已连接 Flow"), ("saved", "已登录 · 点击打开 Flow"),
+            ("connected", "已连接 Flow"), ("saved", "已保存登录 · 待唤起"),
         ]:
             page.evaluate("s => {session.state=s;return refresh()}", state)
             assert page.locator("#login").get_attribute("data-state") == state
             assert page.locator("#login span").text_content() == label
-        assert "关闭网页不会退出账号" in page.locator("#login").get_attribute("title")
+        assert "关闭网页不会退出" in page.locator("#login").get_attribute("title")
+        assert page.locator("#login i").evaluate("el => getComputedStyle(el).backgroundColor") == "rgb(0, 113, 227)"
+        assert page.locator("#login span").evaluate("el => el.scrollWidth <= el.clientWidth")
         page.evaluate("() => {session.display_name='模拟甲';return refresh()}")
-        assert page.locator("#login span").text_content() == "模拟甲"
+        assert page.locator("#login span").text_content() == "已登录 · 待唤起"
+        title = page.locator("#login").get_attribute("title")
+        assert "模拟甲" in title and "执行生成或同步时也会自动唤起" in title
         page.locator("#login").click()
         page.locator("#toast").wait_for(state="visible", timeout=2000)
         assert page.locator("#toast").text_content() == "调试端口暂不可用，请重试"
@@ -855,6 +862,180 @@ def offline_settings(offline_edge):
         assert not errors and not page.evaluate("rejections")
     finally:
         page.close()
+
+
+def test_sync_ui_contract():
+    ui = PROJECT_ROOT / "src/ui_web"
+    html = (ui / "index.html").read_text(encoding="utf-8")
+    css = (ui / "styles.css").read_text(encoding="utf-8")
+    js = (ui / "app.js").read_text(encoding="utf-8")
+    assert "#login[data-state=saved] i {background:var(--apple-blue)}" in css
+    assert "已保存登录 · 待唤起" in js and "已登录 · 待唤起" in js
+    button = html.split('id="syncMedia"', 1)[1].split("</button>", 1)[0]
+    assert 'data-icon="sync"' in button and "<span>同步素材</span>" in button and "hidden" in button
+    assert "同步此项目已有素材" in js and "return syncMedia()" in js
+    sync = js.split("async function syncFlow(cmd)", 1)[1].split("$('sync').onclick", 1)[0]
+    assert sync.index("sync_projects") < sync.index("op:'select'") < sync.index("op:'sync_project_media'")
+    assert "showSyncedMedia(result)" in sync and "result.saved_images" in sync and "result.saved_videos" in sync
+    assert "if(visible)return" in js and "zone=next" in js
+
+
+@pytest.fixture
+def sync_ui(offline_settings):
+    page = offline_settings
+    page.evaluate("""() => {
+        const project=id=>({name:'项目'+id,remote_id:id,source:'flow',remote_profile:'default',images:0,videos:0})
+        window.cached=project('缓存')
+        window.first=project('甲')
+        window.second=project('乙')
+        window.current={...snapshot('default',0,'本地样例'),source:'local',project_list:[cached]}
+        window.commands=[]
+        window.mode='ready'
+        window.addZone=2
+        window.fetch=async(url,opts)=>{
+            if(url!=='/studio')throw Error('意外请求')
+            if(!opts.body)return reply(structuredClone(current))
+            const cmd=JSON.parse(opts.body)
+            commands.push(cmd)
+            if(cmd.op==='sync_projects'){
+                if(mode==='none')return reply({found:0,added:0,synced_ids:[]})
+                if(mode==='switched')current.auth.profile_revision++
+                current.project_list=[cached,first,second]
+                return reply({found:2,added:1,synced_ids:[first.remote_id,second.remote_id]})
+            }
+            if(cmd.op==='select'){
+                Object.assign(current,mode==='changed'?second:current.project_list.find(p=>p.name===cmd.name))
+                return reply({ok:true})
+            }
+            if(cmd.op!=='sync_project_media')throw Error('意外操作')
+            if(mode==='failed')return failed
+            if(mode==='wait')await new Promise(resolve=>window.finishMedia=resolve)
+            if(addZone)current.rows.push({id:'item'+current.rows.length,zone:addZone,status:'done',prompt:'',
+                refs:[],versions:[],mode:addZone===2?'text_to_video':'image'})
+            return reply({saved:+!!addZone,saved_images:+(addZone===1),saved_videos:+(addZone===2),
+                          skipped:2,failed:1,limit:32})
+        }
+        finishState(reply(structuredClone(current)))
+    }""")
+    page.wait_for_function("!polling && state?.source==='local'")
+    return page
+
+
+def test_sync_ui_auto_select_once_and_show_video(sync_ui):
+    page = sync_ui
+    assert page.locator("#syncMedia,.empty button").evaluate_all("els=>els.every(e=>e.hidden)")
+    page.evaluate("mode='wait'")
+    page.locator("#sync").click()
+    page.wait_for_function("!!window.finishMedia")
+    assert page.locator("#sync").is_disabled() and page.locator("#syncMedia").is_disabled()
+    assert page.locator(".empty button").is_disabled()
+    page.evaluate("() => { $('sync').click(); $('syncMedia').click(); finishMedia() }")
+    page.wait_for_function("!working")
+    commands = page.evaluate("commands")
+    assert [c["op"] for c in commands] == ["sync_projects", "select", "sync_project_media"]
+    assert commands[1]["name"] == commands[2]["project"] == "项目甲"
+    assert all(c["profile"] == "default" and c["profile_revision"] == 0 for c in commands)
+    assert page.locator("#sectionTitle").inner_text() == "视频生成"
+    assert page.locator("#syncMedia span").inner_text() == "同步素材"
+    text = page.locator("#toast").inner_text()
+    assert "已同步 2 个项目" in text and "新增 0 张图片、1 个视频" in text and "切换其他项目" in text
+    page.evaluate("mode='ready'; addZone=1")
+    page.locator("#syncMedia").click()
+    page.wait_for_function("!working")
+    assert page.locator("#sectionTitle").inner_text() == "视频生成"  # 当前分区已有内容
+    assert "新增 1 张图片、0 个视频，跳过 2 项，失败 1 项" in page.locator("#toast").inner_text()
+
+
+def test_sync_ui_preserves_selection_and_recovers_from_media_failure(sync_ui):
+    page = sync_ui
+    page.evaluate("() => {Object.assign(current,second);mode='failed';return refresh(true)}")
+    page.locator("#sync").click()
+    page.wait_for_function("!working")
+    assert page.evaluate("commands.map(c=>c.op)") == ["sync_projects", "sync_project_media"]
+    assert page.evaluate("commands[1].project") == "项目乙"
+    assert page.locator("#projects button").count() == 3
+    text = page.locator("#toast").inner_text()
+    assert "已同步 2 个项目" in text and "虚构状态暂不可用" in text
+    page.evaluate("mode='ready';addZone=1")
+    page.locator('[data-zone="2"]').click()
+    page.locator(".empty button").click()
+    page.wait_for_function("!working")
+    assert page.evaluate("commands.length===3 && zone===1")
+    page.evaluate("addZone=0")
+    page.locator('[data-zone="2"]').click()
+    page.locator("#syncMedia").click()
+    page.wait_for_function("!working")
+    assert page.evaluate("commands.length===4 && zone===2")  # 零新增不自动跳转
+
+
+@pytest.mark.parametrize("mode", ["none", "switched", "changed"])
+def test_sync_ui_no_download_on_empty_stale_or_changed_target(sync_ui, mode):
+    page = sync_ui
+    page.evaluate("m => {mode=m;current.name='';return refresh(true)}", mode)
+    page.locator("#sync").click()
+    page.wait_for_function("!working")
+    assert page.evaluate("commands.map(c=>c.op)") == (["sync_projects", "select"] if mode == "changed" else ["sync_projects"])
+
+
+def test_sync_ui_skips_cached_selection_missing_from_synced_ids(sync_ui):
+    page = sync_ui
+    page.evaluate("""() => {
+        Object.assign(current,cached)
+        const original=window.fetch
+        window.fetch=async(url,opts)=>{
+            const cmd=opts.body && JSON.parse(opts.body)
+            if(cmd?.op!=='sync_projects')return original(url,opts)
+            commands.push(cmd)
+            current.project_list=[cached,second]
+            return reply({found:1,added:1,synced_ids:[second.remote_id]})
+        }
+        return refresh(true)
+    }""")
+    page.locator("#sync").click()
+    page.wait_for_function("!working")
+    assert page.evaluate("commands.map(c=>c.op)") == ["sync_projects"]
+    assert page.evaluate("state.remote_id===cached.remote_id && current.name===cached.name")
+    assert page.locator('#projects [aria-current="true"]').get_attribute("data-project") == "项目缓存"
+    assert page.locator('#projects [data-project="项目乙"]').is_visible()
+    text = page.locator("#toast").inner_text()
+    assert "已同步 1 个项目" in text and "未在本次同步列表中" in text
+    assert "已保留当前选择" in text and "同步素材" in text
+    assert page.locator("#syncMedia").is_enabled()
+
+
+def test_sync_ui_keeps_counts_when_media_refresh_fails(sync_ui):
+    page = sync_ui
+    page.evaluate("""() => {
+        const original=window.fetch
+        let failNext=false
+        window.refreshFailures=0
+        window.fetch=async(url,opts)=>{
+            if(url==='/studio'&&!opts.body&&failNext){
+                failNext=false
+                refreshFailures++
+                return failed
+            }
+            const res=await original(url,opts)
+            if(res.ok&&opts.body&&JSON.parse(opts.body).op==='sync_project_media')failNext=true
+            return res
+        }
+    }""")
+    for button, zone, expected, counts in [
+        ("#sync", 2, ["sync_projects", "select", "sync_project_media"], "新增 0 张图片、1 个视频"),
+        ("#syncMedia", 1, ["sync_project_media"], "新增 1 张图片、0 个视频"),
+    ]:
+        page.evaluate("n=>{commands.length=0;addZone=n}", zone)
+        page.locator(button).click()
+        page.wait_for_function("!working")
+        assert page.evaluate("commands.map(c=>c.op)") == expected
+        assert page.evaluate("refreshFailures") == (1 if button == "#sync" else 2)
+        text = page.locator("#toast").inner_text()
+        assert "素材同步未完成" not in text
+        assert ("已同步 2 个项目" in text) == (button == "#sync")
+        assert counts in text and "跳过 2 项，失败 1 项" in text
+        assert "刷新界面失败" in text and "虚构状态暂不可用" in text and "已保存" in text
+        assert page.evaluate("!locked()")
+        assert all(page.locator(selector).is_enabled() for selector in ("#sync", "#syncMedia", "#settings"))
 
 
 def test_settings_safe_before_first_state_and_after_failure(offline_settings):
@@ -1608,11 +1789,57 @@ def test_cloud_selection_open_export_and_run_reject_unverified_listener(manager,
         assert row["status"] == "pending"
 
 
+@pytest.mark.parametrize("op", ["sync_projects", "sync_project_media", "open_project"])
+@pytest.mark.parametrize("after", ["ready", "login", "offline", "conflict"])
+def test_flow_action_cold_start_rechecks_browser(manager, monkeypatch, op, after):
+    from contextlib import nullcontext
+
+    s = manager.studio
+    s.merge_projects([remote()])
+    s.select("Flow-" + FAKE_ID, False)
+    events = []
+    ensure = manager._ensure_profile_browser
+
+    def wake():
+        assert manager._browser_lock.locked() and s.syncing and not s.lock._is_owned()
+        events.append("wake")
+        ensure()
+
+    def launch(**kwargs):
+        assert kwargs["profile_name"] == "default"
+        events.append("launch")
+        status = manager.last_chrome_status
+        status.running = after != "offline"
+        status.login_tab_open = after == "login"
+        if after == "conflict":
+            status.profile_name = "other"
+        return status
+
+    monkeypatch.setattr(manager, "_ensure_profile_browser", wake)
+    monkeypatch.setattr(desktop, "launch_isolated_chrome", launch)
+    cmd = dict(op=op, project=s.name, profile="default", profile_revision=0)
+    if after == "ready":
+        client = SimpleNamespace(connect=lambda: None, bring_to_front=lambda _: None)
+        monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(client))
+        monkeypatch.setattr(flow_sync, "sync_projects", lambda *_: events.append("sync_projects") or [])
+        monkeypatch.setattr(flow_sync, "sync_project_media", lambda *_: events.append("sync_project_media"))
+        monkeypatch.setattr(flow_sync, "project_page", lambda *_: events.append("open_project"))
+        s.command(cmd)
+        assert events == ["wake", "launch", op]
+    else:
+        error = "其他账号" if after == "conflict" else "请先打开独立 Chrome，在 Flow 网页完成登录后重试"
+        with pytest.raises(desktop.BrowserConnectionError, match=error):
+            s.command(cmd)
+        assert events == ["wake", "launch"]
+    assert not s.syncing and not manager._browser_lock.locked() and not manager._open_lock.locked()
+
+
 def test_sync_rejects_foreign_listener_and_revalidates(studio, monkeypatch):
     s, m = studio, studio.manager
     s.merge_projects([remote()])
     s.select("Flow-" + FAKE_ID, False)
     monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: pytest.fail("不应连接"))
+    monkeypatch.setattr(m, "_ensure_profile_browser", lambda: pytest.fail("端口已有监听，不应唤起"))
     with TestClient(create_desktop_fastapi(m)) as client:
         for op in ("sync_projects", "sync_project_media", "open_project"):
             for allowed_checks in (0, 1):
@@ -1690,13 +1917,14 @@ def test_offline_sync_visible_projects_and_downloads(studio, offline_sync, monke
     s, m = studio, studio.manager
     with monkeypatch.context() as patch:
         patch.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(browser))
-        assert s.command(dict(op="sync_projects")) == {"added": 1, "found": 1}
+        assert s.command(dict(op="sync_projects")) == {"added": 1, "found": 1, "synced_ids": [FAKE_ID]}
         s.select("Flow-" + FAKE_ID, False)
         assert s.data["title"] == "离线云项目"
         first = s.command(dict(op="sync_project_media", project=s.name))
-        assert first == dict(saved=2, skipped=1, failed=2, limit=flow_sync.MAX_MEDIA)
+        assert first == dict(saved=2, saved_images=1, saved_videos=1, skipped=1, failed=2, limit=flow_sync.MAX_MEDIA)
         second = s.command(dict(op="sync_project_media", project=s.name))
-        assert second["saved"] == 0 and second["skipped"] == 3 and len(s.data["rows"]) == 2
+        assert second["saved"] == second["saved_images"] == second["saved_videos"] == 0
+        assert second["skipped"] == 3 and len(s.data["rows"]) == 2
         assert s.media(s.row("image_001")["versions"][0]["file"]).suffix == ".png"
         assert s.media(s.row("shot_001")["versions"][0]["file"]).suffix == ".mp4"
         # Edge 自行打开内置下载浮层，该浮层不是同步创建的业务页，不能主动关闭。
@@ -1786,8 +2014,96 @@ def test_offline_sync_seven_level_hover_download(offline_sync, tmp_path):
         return True
 
     result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, accept)
-    assert result == dict(saved=1, skipped=0, failed=0, limit=32)
+    assert result == dict(saved=1, saved_images=0, saved_videos=1, skipped=0, failed=0, limit=32)
     assert received == [b"\x00\x00\x00\x1cftypisom"]
+
+
+def test_offline_sync_narrow_image_tile_reflows_only_temporary_page(offline_sync, tmp_path):
+    browser, routes = offline_sync
+    context = browser.connect().contexts[0]
+    active = context.pages[0]
+    default_size = active.evaluate("getComputedStyle(document.documentElement).fontSize")
+    events = []
+    context.expose_function("recordClick", events.append)
+    routes[FAKE_PROJECT] = """
+        <style>
+          flow-image-tile { display:block; width:170px; height:110px }
+          flow-hotbar-container { display:flex; container-type:inline-size; width:145px; visibility:hidden }
+          flow-image-tile:hover flow-hotbar-container { visibility:visible }
+          @container (max-width:11.5rem) { button { display:none } }
+        </style>
+        <script>
+          function downloadImage(){
+            recordClick('image')
+            const link=document.createElement('a')
+            link.download='offline.PNG'
+            link.href='data:application/octet-stream;base64,iVBORw0KGgo='
+            link.click()
+          }
+        </script>
+        <flow-image-tile>
+          <img width="40" height="40"><flow-hotbar-container>
+            <button aria-label="Download" aria-haspopup="" onclick="downloadImage()">下载</button>
+          </flow-hotbar-container>
+        </flow-image-tile>
+        <flow-image-tile>
+          <img width="40" height="40"><flow-hotbar-container>
+            <button aria-label="下载" onclick="recordClick('unsafe')">重复控件</button>
+            <button aria-label="下载" hidden>另一个下载</button>
+          </flow-hotbar-container>
+        </flow-image-tile>
+        <flow-image-tile onmouseenter="this.parentNode.setAttribute('role','toolbar')">
+          <img width="40" height="40"><flow-hotbar-container>
+            <button aria-label="下载" onclick="recordClick('unsafe')">归属已变更</button>
+          </flow-hotbar-container>
+        </flow-image-tile>"""
+    paths = []
+
+    def accept(path, digest):
+        assert path.suffix == ".png" and path.read_bytes() == b"\x89PNG\r\n\x1a\n"
+        assert digest == flow_sync.media_digest(path)
+        assert active.evaluate("getComputedStyle(document.documentElement).fontSize") == default_size
+        paths.append(path)
+        return True
+
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, accept)
+    assert result == dict(saved=1, saved_images=1, saved_videos=0, skipped=3, failed=0, limit=32)
+    assert events == ["image"] and len(paths) == 1 and not paths[0].exists()
+
+
+def test_offline_sync_waits_for_video_poster_and_rechecks_ownership(offline_sync, tmp_path):
+    browser, routes = offline_sync
+    events = []
+    browser.connect().contexts[0].expose_function("recordClick", events.append)
+    routes[FAKE_PROJECT] = """
+        <style>flow-video-tile { display:block; width:340px; height:190px } img { width:80px; height:80px }</style>
+        <script>
+          function preview(tile) {
+            tile.onmouseenter=null
+            const poster=tile.querySelector('img')
+            poster.hidden=true
+            tile.prepend(document.createElement('video'))
+            if(tile.id==='ambiguous')return
+            setTimeout(()=>{
+              if(tile.id==='moved')tile.parentElement.setAttribute('role','toolbar')
+              poster.remove()
+            },400)
+          }
+          function save(tile) {
+            recordClick(tile.id)
+            const link=document.createElement('a')
+            link.download='offline.mp4'
+            link.href='data:application/octet-stream;base64,AAAAHGZ0eXBpc29t'
+            link.click()
+          }
+        </script>
+    """ + "".join(f"""
+        <div><flow-video-tile id="{key}" onmouseenter="preview(this)">
+          <img><button aria-label="下载" onclick="save(this.parentElement)">下载</button>
+        </flow-video-tile></div>""" for key in ("ready", "moved", "ambiguous"))
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: True)
+    assert result == dict(saved=1, saved_images=0, saved_videos=1, skipped=2, failed=0, limit=32)
+    assert events == ["ready"]
 
 
 def test_offline_sync_rejects_unsafe_media_controls(offline_sync, tmp_path):
@@ -1804,7 +2120,7 @@ def test_offline_sync_rejects_unsafe_media_controls(offline_sync, tmp_path):
         <flow-image-tile onmouseenter="this.querySelector('button').type='submit'">
             <img><button aria-label="下载">悬停后变为提交</button></flow-image-tile>"""
     result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
-    assert result == dict(saved=0, skipped=7, failed=0, limit=32)
+    assert result == dict(saved=0, saved_images=0, saved_videos=0, skipped=7, failed=0, limit=32)
 
 
 def test_offline_sync_stops_on_hover_redirect(offline_sync, tmp_path, monkeypatch):
@@ -1831,7 +2147,7 @@ def test_offline_sync_skips_format_choices_and_caps_media(offline_sync, tmp_path
     expect = page_type.expect_download
     monkeypatch.setattr(page_type, "expect_download", lambda page, **kw: expect(page, timeout=1000))
     result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
-    assert result == dict(saved=0, skipped=31, failed=1, limit=32)
+    assert result == dict(saved=0, saved_images=0, saved_videos=0, skipped=31, failed=1, limit=32)
 
 
 def test_check_page_requires_same_project_origin_and_login_state(offline_flow):
@@ -1900,7 +2216,7 @@ def test_offline_sync_rejects_toolbar_ancestors_before_and_after_hover(offline_s
         </flow-image-tile></div>"""
     result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
     assert events == ["hover"]  # 最后一张悬停后才移入工具栏，所有下载按钮均为零点击。
-    assert result == dict(saved=0, skipped=7, failed=0, limit=32)
+    assert result == dict(saved=0, saved_images=0, saved_videos=0, skipped=7, failed=0, limit=32)
 
 
 def test_offline_sync_isolates_nested_cards_and_excludes_title_controls(offline_sync):

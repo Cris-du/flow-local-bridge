@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from .browser_manager import LoginRequiredError
 from .config_loader import DEFAULT_FLOW_URL
@@ -291,13 +292,38 @@ def _matches_media_type(path):
     )
 
 
+@contextmanager
+def _media_buttons(browser, page, url, rules):
+    """窄瓦片会按容器宽度收起下载按钮。仅在同步临时页缩小默认字号，让网页自行排版。"""
+    buttons = _settled_items(page, rules["download"], MAX_MEDIA)
+    compact = page.evaluate("""([buttons, tile]) => buttons.some(button => {
+        const bar = button.closest('flow-hotbar-container');
+        if (!bar?.closest(tile) || button.hidden || button.getAttribute('aria-haspopup')) return false;
+        const width = bar.getBoundingClientRect().width;
+        return width > 0 && width < 12 * parseFloat(getComputedStyle(document.documentElement).fontSize)
+            && getComputedStyle(bar).containerType === 'inline-size' && getComputedStyle(button).display === 'none';
+    })""", [buttons, rules["media_tile"]])
+    if not compact:
+        yield buttons
+        return
+
+    check_page(browser, page, url)
+    control = page.context.new_cdp_session(page)
+    try:
+        control.send("Page.setFontSizes", {"fontSizes": {"standard": 10}})
+        # 虚拟列表延迟替换瓦片，数量可能不变。重排后丢弃旧句柄，再按原规则核验。
+        page.wait_for_timeout(3000)
+        yield _settled_items(page, rules["download"], MAX_MEDIA)
+    finally:
+        control.detach()
+
+
 def sync_project_media(browser, url, folder, accept):
     """逐个处理当前项目内的显式下载按钮。已接收的本地文件不受后续失败影响。"""
     project_id(url)
     rules = browser.selectors["sync"]
-    saved = skipped = failed = 0
-    with _temporary_page(browser, url) as page:
-        buttons = _settled_items(page, rules["download"], MAX_MEDIA)
+    saved_images = saved_videos = skipped = failed = 0
+    with _temporary_page(browser, url) as page, _media_buttons(browser, page, url, rules) as buttons:
         for button in buttons:
             check_page(browser, page, url)
             with TemporaryDirectory(dir=folder) as temp:
@@ -310,6 +336,15 @@ def sync_project_media(browser, url, folder, accept):
                     card.scroll_into_view_if_needed(timeout=6000)
                     card.hover(timeout=6000)
                     button.wait_for_element_state("visible", timeout=2500)
+                    # 视频预览加载时，播放器会与封面短暂共存。等网页移除封面后再做完整校验。
+                    if card.evaluate("""el => el.localName === 'flow-video-tile'
+                            && el.querySelectorAll('video').length === 1 && el.querySelectorAll('img').length === 1
+                            && ![...el.querySelectorAll('video,img')].every(node => node.checkVisibility())"""):
+                        try:
+                            card.wait_for_selector("img", state="detached", timeout=5000)
+                        except PlaywrightTimeoutError:
+                            skipped += 1
+                            continue
                     # 悬停可以触发重绘、换页或替换按钮。点击前重新核对归属和同一张卡片。
                     current = _media_card(button, rules)
                     if current is None or not card.evaluate("(el, other) => el === other", current):
@@ -326,8 +361,11 @@ def sync_project_media(browser, url, folder, accept):
                     failed += 1
                     continue
                 check_page(browser, page, url)
-                if accept(path, media_digest(path)):
-                    saved += 1
-                else:
+                if not accept(path, media_digest(path)):
                     skipped += 1
-    return dict(saved=saved, skipped=skipped, failed=failed, limit=MAX_MEDIA)
+                elif path.suffix == ".mp4":
+                    saved_videos += 1
+                else:
+                    saved_images += 1
+    return dict(saved=saved_images + saved_videos, saved_images=saved_images, saved_videos=saved_videos,
+                skipped=skipped, failed=failed, limit=MAX_MEDIA)

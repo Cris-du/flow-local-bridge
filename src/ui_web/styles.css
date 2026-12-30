@@ -104,6 +104,8 @@ h1 {font-size:17px;letter-spacing:-.015em}
 .current {gap:4px}
 .current h1 {margin-right:4px}
 .current button {width:28px;height:28px}
+#syncMedia {width:auto;height:30px;gap:6px;padding:0 10px;border-radius:var(--pill);font-weight:600;color:var(--active);background:var(--tint)}
+#syncMedia:hover:not(:disabled) {background:color-mix(in srgb,var(--active) 16%,transparent)}
 nav {padding:4px;border-radius:12px;background:var(--track);gap:0;box-shadow:inset 0 1px 2px var(--line)}
 nav button {border-radius:8px;height:28px;padding:0 12px;background:transparent;color:var(--muted)}
 nav .active {font-weight:600;color:var(--ink);background:var(--raised);box-shadow:0 1px 3px rgba(0,0,0,.1),0 .5px 1px rgba(0,0,0,.06)}
@@ -116,7 +118,8 @@ nav .active {font-weight:600;color:var(--ink);background:var(--raised);box-shado
 #login span {overflow:hidden;text-overflow:ellipsis}
 #login i,.badge:before {display:block;content:"";width:7px;height:7px;background:var(--muted);border-radius:50%;flex:none}
 #login[data-state=connected] i {background:#28ba62}
-#login[data-state=saved] i {background:#809bb9}
+.dark #login[data-state=connected] i {background:#32D74B}
+#login[data-state=saved] i {background:var(--apple-blue)}
 #login[data-state=waiting_login] i {background:var(--amber);animation:pulse 1.8s ease-in-out infinite}
 @keyframes pulse {50%{opacity:.55}}
 main {max-width:1240px;padding:0 24px 48px;margin:auto}
@@ -210,8 +213,9 @@ figure small {margin-top:4px;display:-webkit-box;-webkit-line-clamp:2;-webkit-bo
 .tools .primary:hover {background:var(--hot);color:white}
 .empty {text-align:center;padding:64px 20px;border-radius:20px;border:1px dashed var(--border);background:color-mix(in srgb,var(--paper) 40%,transparent)}
 .empty div {display:grid;place-items:center;width:68px;height:68px;border-radius:50%;background:var(--track);color:var(--muted);margin:0 auto 16px}
-.empty svg {width:36px;height:36px}
+.empty div svg {width:36px;height:36px}
 .empty p,dialog p {font-size:13px;color:var(--muted);margin-top:8px}
+.empty .primary {margin-top:20px;height:40px;padding:0 18px;border-radius:var(--pill)}
 dialog {width:640px;max-height:90vh;color:var(--ink);background:var(--raised);border:0;box-shadow:0 24px 64px rgba(0,0,0,.18),0 0 0 1px var(--border)}
 dialog::backdrop {background:rgba(0,0,0,.22);backdrop-filter:blur(8px)}
 dialog[open] {animation:enter .2s ease-out}
@@ -257,10 +261,21 @@ dialog[open] {animation:enter .2s ease-out}
   .compare figure {padding:8px}
   .compare [data-op=choose] svg {display:none}
 }
-@container (max-width:720px){
+@media (max-width:940px){
+  #syncMedia {width:30px;padding:0}
+  #syncMedia span {display:none}
+}
+@container (max-width:660px){
+  header {padding:0 8px;gap:6px;grid-template-columns:minmax(0,1fr) auto minmax(166px,1fr)}
+  nav button,#actions button {padding:0 6px;font-size:12px}
+  #progress:empty {display:none}
+}
+@container (max-width:500px){
   header {height:auto;min-height:96px;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:8px 12px}
   nav {grid-row:2;grid-column:1/-1}
   nav button {flex:1}
+}
+@container (max-width:720px){
   .split {grid-template-columns:minmax(0,1fr)}
   .compare {grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}
   #addBar {flex-wrap:wrap;gap:8px}
