@@ -110,6 +110,8 @@ nav {padding:4px;border-radius:12px;background:var(--track);gap:0;box-shadow:ins
 nav button {border-radius:8px;height:28px;padding:0 12px;background:transparent;color:var(--muted)}
 nav .active {font-weight:600;color:var(--ink);background:var(--raised);box-shadow:0 1px 3px rgba(0,0,0,.1),0 .5px 1px rgba(0,0,0,.06)}
 #progress {white-space:nowrap;color:var(--active)}
+#stopSync {height:32px;border-radius:var(--pill);font-weight:600;background:var(--alert);color:var(--danger)}
+#stopSync:hover:not(:disabled) {background:color-mix(in srgb,var(--danger) 19%,transparent)}
 #actions button {height:32px;padding:0 12px;gap:4px;border-radius:var(--pill)}
 #actions [data-op=failed] {background:transparent;color:var(--muted);border-color:var(--border)}
 #actions [data-op=failed]:hover:not(:disabled) {background:var(--track)}
@@ -250,6 +252,7 @@ dialog[open] {animation:enter .2s ease-out}
   header {padding:0 12px;gap:8px;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr)}
   nav button {padding:0 8px}
   nav svg,#actions svg {display:none}
+  #stopSync {padding:0 9px;gap:4px;font-size:12px}
   #actions {gap:4px}
   #actions button {padding:0 10px;font-size:12px}
   main {padding:0 16px 36px}
@@ -260,6 +263,10 @@ dialog[open] {animation:enter .2s ease-out}
   figure button {padding:0 5px}
   .compare figure {padding:8px}
   .compare [data-op=choose] svg {display:none}
+}
+@container (max-width:760px){
+  header:has(#stopSync:not([hidden])) {grid-template-columns:minmax(0,1fr) auto auto}
+  #stopSync svg {display:none}
 }
 @media (max-width:940px){
   #syncMedia {width:30px;padding:0}
@@ -272,8 +279,13 @@ dialog[open] {animation:enter .2s ease-out}
 }
 @container (max-width:500px){
   header {height:auto;min-height:96px;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:8px 12px}
+  header:has(#stopSync:not([hidden])) {grid-template-columns:minmax(0,1fr) auto}
   nav {grid-row:2;grid-column:1/-1}
   nav button {flex:1}
+}
+@container (max-width:420px){
+  header:has(#stopSync:not([hidden])) .end {grid-row:3;grid-column:1/-1;justify-content:space-between}
+  header:has(#stopSync:not([hidden])) .current {grid-column:1/-1}
 }
 @container (max-width:720px){
   .split {grid-template-columns:minmax(0,1fr)}

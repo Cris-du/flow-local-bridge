@@ -12,7 +12,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from .browser_manager import LoginRequiredError
 from .config_loader import DEFAULT_FLOW_URL
@@ -21,6 +20,8 @@ from .models import StudioProject, project_id
 MAX_PROJECTS = 100
 MAX_MEDIA = 32
 IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp")
+# expect_download 从点击前开始计时，须覆盖后台页的低帧率和网页准备高清视频的时间。
+DOWNLOAD_EVENT_TIMEOUT_MS = 45000
 
 
 class SyncError(RuntimeError):
@@ -94,6 +95,9 @@ def _temporary_page(browser, url):
             control.send("Target.createTarget", {"url": blank, "background": True})
         page = created.value
         _verified_browser(browser)
+        if url != DEFAULT_FLOW_URL:
+            # 只在同步素材的临时页先于网页注册捕获监听，用户原有标签页不受影响。
+            page.add_init_script(_DOWNLOAD_GUARD)
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         check_page(browser, page, url)
         yield page
@@ -256,29 +260,76 @@ def media_digest(path):
     return digest.hexdigest()
 
 
-def _media_card(button, rules):
-    """悬停前后均检查整条祖先链，再在八层内核对单媒体、单下载按钮。"""
-    if not button.evaluate("""el => el.tagName === 'BUTTON' && !el.form && !el.hasAttribute('href')
-        && !el.closest('a,[role="link"],[role="toolbar"],[role="menubar"],header,nav,footer,form')
-        && el.getAttribute('type')?.trim().toLowerCase() !== 'submit'
-        && /^(下载|Download)$/i.test(el.getAttribute('aria-label') || '')"""):
+def _remote_key(tile_tag, source):
+    """只保留稳定资产路径的单向指纹，缺少有效路径时改用文件内容去重。"""
+    if tile_tag not in ("flow-image-tile", "flow-video-tile") or not isinstance(source, str) or not source:
         return None
-    in_tile = button.evaluate("(el, tile) => !!el.closest(tile)", rules["media_tile"])
-    node = button
-    for _ in range(8):
-        node = node.query_selector(rules["parent"])
-        if node is None or node.evaluate("el => ['BODY','HTML','MAIN','NAV','HEADER'].includes(el.tagName)"):
+    try:
+        parts = urlsplit(source)
+        host = parts.hostname
+        if (parts.scheme not in ("http", "https") or not host or parts.username is not None
+                or parts.port == 0 or any(c.isspace() for c in host)):
             return None
-        if in_tile and not node.evaluate("(el, tile) => el.matches(tile)", rules["media_tile"]):
-            continue
-        if not in_tile and node.query_selector(rules["media_tile"]):
+        if parts.port is not None and parts.port != (443 if parts.scheme == "https" else 80):
+            host = f"{host}:{parts.port}"
+        path = re.sub(r"=[swh]\d+(?:-[\w]+)*$", "", parts.path)
+        if not path.strip("/"):
             return None
-        media = node.query_selector_all(rules["media"])
-        if media or in_tile:
-            if len(media) == 1 and media[0].is_visible() and len(node.query_selector_all(rules["download"])) == 1:
-                return node
-            return None
-    return None
+        return hashlib.sha256(f"{tile_tag}:{host.lower()}{path}".encode()).hexdigest()
+    except ValueError:
+        return None
+
+
+_CARD_SOURCE = """el => {
+    const image = el.querySelector('img[src]'), video = el.querySelector('video[poster]');
+    return [el.localName, image?.getAttribute('src')?.trim() && image.src,
+            video?.getAttribute('poster')?.trim() && video.poster];
+}"""
+
+
+def _source_key(tag, src, poster):
+    return _remote_key(tag, src) or _remote_key(tag, poster)
+
+
+def _card_remote_key(card):
+    return _source_key(*card.evaluate(_CARD_SOURCE))
+
+
+# 悬停前、悬停后及浏览器分发原生事件时使用完全相同的归属判定。
+_MEDIA_CARD = """(el, rules) => {
+    if (!el.isConnected || el.tagName !== 'BUTTON' || el.form || el.hasAttribute('href')
+        || el.closest('a,[role="link"],[role="toolbar"],[role="menubar"],header,nav,footer,form')
+        || el.getAttribute('type')?.trim().toLowerCase() === 'submit'
+        || !/^(下载|Download)$/i.test(el.getAttribute('aria-label') || '')) return null;
+    const tile = el.closest(rules.media_tile);
+    let node = el;
+    for (let i = 0; i < 8; i++) {
+        node = node.parentElement;
+        if (!node || node.matches('body,html,main,nav,header')) return null;
+        if (tile && node !== tile) continue;
+        if (node.querySelector(rules.media_tile) || node.parentElement?.closest(rules.media_tile)) return null;
+        const media = [...node.querySelectorAll(rules.media)];
+        if (!media.length && !tile) continue;
+        const downloads = node.querySelectorAll(rules.download);
+        if (downloads.length !== 1 || downloads[0] !== el) return null;
+        if (media.length !== 1 && !(tile && node.localName === 'flow-video-tile' && media.length === 2
+            && node.querySelectorAll('video').length === 1 && node.querySelectorAll('img').length === 1)) return null;
+        return media.some(item => {
+            const rect = item.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && item.checkVisibility({checkVisibilityCSS:true});
+        }) ? node : null;
+    }
+    return null;
+}"""
+
+
+def _media_card(button, rules):
+    """悬停前后均检查完整祖先链。仅独立视频瓦片允许播放器与一张封面共存。"""
+    handle = button.evaluate_handle(_MEDIA_CARD, rules)
+    card = handle.as_element()
+    if card is None:
+        handle.dispose()
+    return card
 
 
 def _matches_media_type(path):
@@ -312,60 +363,210 @@ def _media_buttons(browser, page, url, rules):
     try:
         control.send("Page.setFontSizes", {"fontSizes": {"standard": 10}})
         # 虚拟列表延迟替换瓦片，数量可能不变。重排后丢弃旧句柄，再按原规则核验。
-        page.wait_for_timeout(3000)
-        yield _settled_items(page, rules["download"], MAX_MEDIA)
+        candidates = page.locator(rules["download"])
+        for _ in range(12):
+            page.wait_for_timeout(150)
+            if candidates.evaluate_all("""(buttons, [tile, limit]) => buttons.slice(0,limit).some(button =>
+                    button.closest('flow-hotbar-container')?.closest(tile) && !button.hidden
+                    && !button.getAttribute('aria-haspopup') && getComputedStyle(button).display !== 'none'
+                )""", [rules["media_tile"], MAX_MEDIA]):
+                break
+        yield candidates.element_handles()[:MAX_MEDIA]
     finally:
         control.detach()
 
 
-def sync_project_media(browser, url, folder, accept):
+def sync_project_media(browser, url, folder, accept, *, stop_event=None, on_progress=None):
     """逐个处理当前项目内的显式下载按钮。已接收的本地文件不受后续失败影响。"""
     project_id(url)
     rules = browser.selectors["sync"]
-    saved_images = saved_videos = skipped = failed = 0
+    counts = dict(saved_images=0, saved_videos=0, skipped=0, failed=0)
+    has_remote_key = getattr(accept, "has_remote_key", None)
+
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
+    def result():
+        summary = dict(**counts, saved=counts["saved_images"] + counts["saved_videos"], limit=MAX_MEDIA)
+        if stop_event is not None:
+            summary["stopped"] = stopped()
+        return summary
+
+    if stopped():
+        return result()
     with _temporary_page(browser, url) as page, _media_buttons(browser, page, url, rules) as buttons:
+        pending_download = False
+        if on_progress:
+            on_progress(dict(current=0, total=len(buttons), **counts))
         for button in buttons:
+            if stopped():
+                break
             check_page(browser, page, url)
-            with TemporaryDirectory(dir=folder) as temp:
-                try:
-                    card = _media_card(button, rules)
-                    if card is None:
-                        skipped += 1
-                        continue
-                    # 后台页连续下载时，浏览器可能降低用于判断元素稳定性的帧率。
-                    card.scroll_into_view_if_needed(timeout=6000)
-                    card.hover(timeout=6000)
-                    button.wait_for_element_state("visible", timeout=2500)
-                    # 视频预览加载时，播放器会与封面短暂共存。等网页移除封面后再做完整校验。
-                    if card.evaluate("""el => el.localName === 'flow-video-tile'
-                            && el.querySelectorAll('video').length === 1 && el.querySelectorAll('img').length === 1
-                            && ![...el.querySelectorAll('video,img')].every(node => node.checkVisibility())"""):
-                        try:
-                            card.wait_for_selector("img", state="detached", timeout=5000)
-                        except PlaywrightTimeoutError:
-                            skipped += 1
-                            continue
-                    # 悬停可以触发重绘、换页或替换按钮。点击前重新核对归属和同一张卡片。
-                    current = _media_card(button, rules)
-                    if current is None or not card.evaluate("(el, other) => el === other", current):
-                        skipped += 1
-                        continue
-                    check_page(browser, page, url)
-                    with page.expect_download(timeout=10000) as event:
-                        button.click(timeout=3000)
-                    path = save_download(event.value, Path(temp) / uuid4().hex, (*IMAGE_TYPES, ".mp4"))
-                    if not _matches_media_type(path):
-                        raise ValueError("文件与媒体格式不符")
-                except (PlaywrightError, OSError, ValueError):
-                    # 仅弹出格式/清晰度菜单时等待下载超时，记本项失败，不代选或再次点击。
-                    failed += 1
-                    continue
-                check_page(browser, page, url)
-                if not accept(path, media_digest(path)):
-                    skipped += 1
-                elif path.suffix == ".mp4":
-                    saved_videos += 1
-                else:
-                    saved_images += 1
-    return dict(saved=saved_images + saved_videos, saved_images=saved_images, saved_videos=saved_videos,
-                skipped=skipped, failed=failed, limit=MAX_MEDIA)
+            outcome = _sync_card(browser, page, url, rules, button, folder, accept, has_remote_key,
+                                 pending_download=pending_download)
+            if outcome in ("unconfirmed", "interrupted"):
+                pending_download = True
+                outcome = "failed" if outcome == "unconfirmed" else "skipped"
+            counts[outcome] += 1
+            if on_progress:
+                on_progress(dict(current=sum(counts.values()), total=len(buttons), **counts))
+    return result()
+
+
+# Playwright 的原生 click 会等待可操作性并重新定位。把命中时的快照留在临时页，
+# 在事件送达网页前同步复核，期间即便同一个按钮节点被移用，也不会点击新的目标。
+_DOWNLOAD_GUARD = """(() => {
+    if (window !== top) return;
+    const mediaCard = """ + _MEDIA_CARD + """;
+    const source = """ + _CARD_SOURCE + """;
+    let candidate, armed = false, blocked = false, pressed = false, clicked = false;
+    const hits = (el, target) => target instanceof Element && target.closest('button') === el
+        && !target.closest('a,[role="link"],input,select,textarea');
+    // 无封面的视频没有可入库的指纹，仍须防同一播放器在按下前换源。
+    const videoSource = media => media?.localName === 'video'
+        ? media.getAttribute('src') ?? media.querySelector('source')?.getAttribute('src') : null;
+    function position(el) {
+        if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')
+            || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return null;
+        const rect = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        return hits(el, hit) ? rect : null;
+    }
+    function matches() {
+        const {tile, el, rect, asset, media, video, url, rules} = candidate;
+        if (location.href !== url || mediaCard(el, rules) !== tile) return false;
+        const now = position(el);
+        if (!now || !['x','y','width','height'].every(k => rect[k] === now[k])) return false;
+        if (!source(tile).every((v, i) => v === asset[i])) return false;
+        return media === (tile.querySelector('video') || tile.querySelector('img')) && videoSource(media) === video;
+    }
+    function capture(event) {
+        if (!armed || !event.isTrusted) return;
+        const {el} = candidate;
+        if (!blocked && !clicked && event.button === 0 && (pressed || event.type === 'pointerdown') && matches()
+            && hits(el, event.target) && hits(el, document.elementFromPoint(event.clientX, event.clientY))) {
+            pressed = true;
+            if (event.type === 'click') clicked = true;
+            return;
+        }
+        blocked = true;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+    for (const type of ['pointerdown','mousedown','pointerup','mouseup','click'])
+        window.addEventListener(type, capture, {capture:true, passive:false});
+    Object.defineProperty(window, '__flowSyncDownload', {value: Object.freeze({
+        ready(tile, el) {
+            if (!el.isConnected || !tile.contains(el)) return 'changed';
+            const rect = position(el);
+            if (!rect) return false;
+            const media = tile.querySelector('video') || tile.querySelector('img');
+            candidate = {tile, el, rect, media, video:videoSource(media), asset:source(tile), url:location.href};
+            return true;
+        },
+        confirm(tile, el, rules) {
+            if (candidate?.tile !== tile || candidate.el !== el) return null;
+            candidate.rules = rules;
+            return matches() ? candidate.asset : null;
+        },
+        arm() {
+            blocked = pressed = clicked = false;
+            armed = matches();
+            return armed;
+        },
+        finish() {
+            armed = false;
+            const state = clicked ? 'clicked' : pressed ? 'interrupted'
+                : blocked || !matches() ? 'skipped' : 'unconfirmed';
+            candidate = null;
+            return state;
+        }
+    })});
+})()"""
+
+
+def _download_ready(page, card, button):
+    """visible 包含透明元素。只等同一按钮实际显现并能够接收点击，不等封面移除。"""
+    ready = page.wait_for_function("([tile, el]) => window.__flowSyncDownload.ready(tile, el)",
+                                   arg=[card, button], polling=100, timeout=6000)
+    try:
+        return ready.json_value() is True
+    finally:
+        ready.dispose()
+
+
+class _ClickAborted(Exception):
+    """在 expect_download 内取消等待，避免把随后到达的事件误认作本项下载。"""
+
+
+def _click_download(page, button):
+    if not page.evaluate("() => window.__flowSyncDownload.arm()"):
+        raise _ClickAborted("skipped")
+    completed = False
+    try:
+        button.click(timeout=8000)
+        completed = True
+    except PlaywrightError:
+        # 控件脱离文档或被遮挡也会使 click 报错，按实际已分发的事件确定能否继续。
+        pass
+    finally:
+        state = page.evaluate("() => window.__flowSyncDownload.finish()")
+    if state != "clicked":
+        # 若网页已收到按下事件，按未确认下载隔离后续按钮，防止迟到事件串项。
+        raise _ClickAborted(state)
+    if not completed:
+        raise _ClickAborted("unconfirmed")
+
+
+def _sync_card(browser, page, url, rules, button, folder, accept, has_remote_key, *, pending_download=False):
+    try:
+        card = _media_card(button, rules)
+        if card is None:
+            return "skipped"
+        key = _card_remote_key(card)
+        if key and has_remote_key and has_remote_key(key):
+            return "skipped"
+        if pending_download:
+            # Playwright 的下载事件属于页面。上次点击未确认时，迟到事件不能记到另一张瓦片。
+            raise SyncError("未确认上一项的下载，已停止同步以防素材错配。请检查网页下载状态")
+        # hover 自带滚动与可操作性检查。后台页可能降帧，避免额外滚动再等一遍稳定帧。
+        card.hover(timeout=8000)
+        button.wait_for_element_state("visible", timeout=2500)
+        if not _download_ready(page, card, button):
+            return "skipped"
+        # 悬停可能重绘、换页或复用同一瓦片。即使封面已卸载也必须复核卡片及按钮。
+        check_page(browser, page, url)
+        source = page.evaluate("args => window.__flowSyncDownload.confirm(...args)", [card, button, rules])
+        if not source:
+            return "skipped"
+        current_key = _source_key(*source)
+        if key and current_key != key:
+            return "skipped"
+        if not key and current_key and has_remote_key and has_remote_key(current_key):
+            return "skipped"
+    except PlaywrightError:
+        return "failed"
+    try:
+        with page.expect_download(timeout=DOWNLOAD_EVENT_TIMEOUT_MS) as event:
+            _click_download(page, button)
+            # 明确展开格式菜单时直接结束等待，不代选格式或再次点击。
+            if page.evaluate("""() => Array.from(document.querySelectorAll('menu,[role="menu"],[role="listbox"]'))
+                    .some(el => el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))"""):
+                raise PlaywrightError("下载需要选择格式")
+    except _ClickAborted as exc:
+        return exc.args[0]
+    except PlaywrightError:
+        return "unconfirmed"
+    with TemporaryDirectory(dir=folder) as temp:
+        try:
+            path = save_download(event.value, Path(temp) / uuid4().hex, (*IMAGE_TYPES, ".mp4"))
+            if not _matches_media_type(path):
+                return "failed"
+            digest = media_digest(path)
+        except (PlaywrightError, OSError, ValueError):
+            return "failed"
+        check_page(browser, page, url)
+        saved = accept(path, digest, remote_key=current_key) if current_key else accept(path, digest)
+        if not saved:
+            return "skipped"
+        return "saved_videos" if path.suffix == ".mp4" else "saved_images"

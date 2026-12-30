@@ -40,6 +40,7 @@ document.querySelectorAll('[data-icon]').forEach(el=>el.insertAdjacentHTML('afte
 const media=f=>'/media?project='+encodeURIComponent(state.name)+'&file='+encodeURIComponent(f)
  +'&profile_revision='+encodeURIComponent(state.auth.profile_revision)
 let state,zone=1,timer,selectors,polling=false,revision=0,scanVersion=0,openingFlow=false,working=''
+let pollTimer,lastSyncId=0,syncRefreshError=''
 const pending=new Map()
 let saveTimer,flushing
 const locked=()=>!state?.auth||state.busy||state.syncing||!!working
@@ -47,6 +48,8 @@ const profileScope=()=>({profile:state.auth.profile,profile_revision:state.auth.
 const sameProfile=auth=>state?.auth&&auth.profile===state.auth.profile&&auth.profile_revision===state.auth.profile_revision
 function clearProfile(){
  ++scanVersion
+ lastSyncId=0
+ syncRefreshError=''
  $('drawer').close()
  $('modal').close()
  $('modal').replaceChildren()
@@ -88,20 +91,51 @@ function renderLogin(auth){
  button.title=auth.state==='saved'?(auth.display_name?auth.display_name+' · ':'')+
   '登录态已保存在本地，关闭网页不会退出；点击打开 Flow，执行生成或同步时也会自动唤起':button.textContent
 }
+// 卡片只比较展示数据。后端回填去重索引时，保留播放器节点和播放位置。
+function cardSignature(r){
+ return JSON.stringify([r.id,r.zone,r.name,r.tag,r.star,r.prompt,r.mode,r.ratio,r.refs,
+  r.status,r.error,r.chosen,r.local,r.versions.map(v=>[v.file,v.shot,v.prompt])])
+}
 async function refresh(force=false){
  const token=++revision
  let next
  try{next=await request('/studio')}
- catch(error){if(token===revision)throw error;return}
+ catch(error){
+  if(token!==revision)return
+  if(state?.sync_progress)syncRefreshError=error.message
+  throw error
+ }
  if(token!==revision||(!force&&(working||pending.size||flushing)))return
  if(!next.auth||!Array.isArray(next.rows))throw Error('工作台状态尚未就绪，请稍后再试')
- const switched=state&&!sameProfile(next.auth)
+ const previous=state,switched=previous&&!sameProfile(next.auth)
  if(switched)clearProfile()
- const changed=force||!state||switched||['busy','syncing','rows','name','order','title','project_list','notice'].some(
+ const sameProject=previous&&!switched&&previous.name===next.name&&previous.remote_id===next.remote_id
+ if(!sameProject)syncRefreshError=''
+ const samePrefix=sameProject&&previous.rows.length<=next.rows.length&&
+  previous.rows.every((r,i)=>cardSignature(r)===cardSignature(next.rows[i]))
+ const changed=force||!samePrefix||previous.rows.length!==next.rows.length||
+  ['busy','syncing','order','title','project_list','notice'].some(
   k=>JSON.stringify(next[k])!==JSON.stringify(state[k]))
  state=next
- if(changed)render()
+ const result=next.sync_result
+ const completed=result&&result.id>lastSyncId&&!next.syncing&&next.source==='flow'&&
+  result.project===next.name&&result.profile_revision===next.auth.profile_revision&&
+  next.remote_profile===next.auth.profile
+ if(completed)lastSyncId=result.id
+ const report=completed&&sameProject
+ const oldZone=zone
+ if(report)showSyncedMedia(result)
+ else if(sameProject&&next.syncing&&next.sync_progress&&
+         !previous.sync_progress?.saved_images&&!previous.sync_progress?.saved_videos)showSyncedMedia(next.sync_progress)
+ if(changed||zone!==oldZone){
+  // 同步仅追加素材。保留已在播放的视频节点，避免每次入库都重置播放位置。
+  const append=samePrefix&&zone===oldZone&&(previous.syncing||(!working&&!previous.busy&&!next.busy))&&
+   JSON.stringify(previous.order)===JSON.stringify(next.order)
+  render(append)
+ }
  else renderStatus()
+ if(report)reportSync(result)
+ if(next.syncing&&!polling)schedulePoll()
 }
 function queueEdit(id,fields){
  if(locked())return
@@ -134,6 +168,7 @@ async function act(op,fields={}){
  if(working||!state)return
  working=op
  ++revision
+ const previousResult=lastSyncId
  const cmd={project:state.name,...profileScope(),zone,op,...fields}
  lockControls()
  renderStatus()
@@ -146,8 +181,9 @@ async function act(op,fields={}){
   return result
  }catch(error){
   if(!pending.size)await refresh(true).catch(()=>{}) // 保留原操作的失败原因
-  if(op==='sync_projects'||op==='sync_project_media'){
-   if(sameProfile(cmd))toast(error.message)
+  if(op==='sync_projects'||op==='sync_project_media'||op==='stop_sync'){
+   // 请求与最后一项完成可能同时发生，保留刚收到的最终计数。
+   if(sameProfile(cmd)&&previousResult===lastSyncId)toast(error.message)
    return
   }
   throw error
@@ -163,13 +199,23 @@ function view(n){
  render()
  $('workspace').scrollTop=0
 }
+function stoppableSyncId(){
+ const progress=state?.syncing&&state.sync_progress
+ return progress&&!progress.stopping&&Number.isSafeInteger(progress.id)&&progress.id>0?progress.id:null
+}
 function renderStatus(){
  renderLogin(state.auth)
  $('login').disabled=openingFlow||locked()
+ const progress=state.syncing&&state.sync_progress
  const syncing=working==='sync_projects'||working==='sync_project_media'||state.syncing
  $('actions').hidden=!!syncing
- $('progress').textContent=syncing?'同步中…':state.busy?(state.stopping?'本条完成后停止':state.wait?'冷却 '+state.wait+' 秒':'正在生成…'):''
- $('sync').classList.toggle('rotating',syncing)
+ $('stopSync').hidden=!progress
+ $('stopSync').disabled=!!working||stoppableSyncId()===null
+ $('progress').textContent=progress?(progress.stopping?'本条完成后停止同步':
+  progress.total?`同步素材 ${progress.current} / ${progress.total} · 新增 ${progress.saved_images+progress.saved_videos}`:'正在检查素材…'):
+  syncing?'同步中…':state.busy?(state.stopping?'本条完成后停止':state.wait?'冷却 '+state.wait+' 秒':'正在生成…'):''
+ $('sync').classList.toggle('rotating',working==='sync_projects')
+ $('syncMedia').classList.toggle('rotating',!!progress||working==='sync_project_media')
  $('notice').textContent=state.notice||''
  $('notice').hidden=!state.notice
 }
@@ -211,7 +257,7 @@ function lockControls(){
  })
  refreshRunButtons()
 }
-function render(){
+function render(append=false){
  sidebar()
  document.querySelectorAll('nav button').forEach(b=>{
   b.classList.toggle('active',+b.dataset.zone===zone)
@@ -232,7 +278,10 @@ function render(){
  const cloud=state.name&&state.source==='flow'
  const hint=!state.name?'从边栏选择、新建项目，或同步 Flow 中的项目。':cloud?'一键从 Flow 拉取此项目已有的图片与视频。':
   ['','在下方添加素材，或直接导入本地图片。','在下方添加镜头，填写提示词并挂载素材。','生成或同步视频后，在这里对比版本、选片和排序。'][zone]
- $('cards').innerHTML=rows.map(card).join('')||`<div class="empty"><div>${icon(!state.name?'folder':['','image','video','star'][zone])}</div>
+ const cards=$('cards')
+ if(append&&cards.firstElementChild?.tagName==='ARTICLE'&&cards.childElementCount<=rows.length){
+  cards.insertAdjacentHTML('beforeend',rows.slice(cards.childElementCount).map(card).join(''))
+ }else cards.innerHTML=rows.map(card).join('')||`<div class="empty"><div>${icon(!state.name?'folder':['','image','video','star'][zone])}</div>
   <h2>${emptyTitle}</h2><p>${hint}</p>${cloud?btn('sync','同步此项目已有素材','primary'):''}</div>`
  lockControls()
  renderStatus()
@@ -305,61 +354,68 @@ function collapse(hidden){
 $('collapse').onclick=()=>collapse(true)
 $('expand').onclick=()=>collapse(false)
 function showSyncedMedia(result){
- if(!result.saved)return
+ if(!result.saved_images&&!result.saved_videos)return
  const visible=zone===3?state.rows.some(r=>r.zone===2&&r.versions.length):state.rows.some(r=>r.zone===zone)
  if(visible)return
  const next=result.saved_images?1:2
  if(state.rows.some(r=>r.zone===next)){
   zone=next
-  render()
   $('workspace').scrollTop=0
  }
 }
+function reportSync(result){
+ const counts=`当前项目新增 ${result.saved_images} 张图片、${result.saved_videos} 个视频，跳过 ${result.skipped} 项，失败 ${result.failed} 项。`
+ const status=result.error?result.error+'。':result.stopped?'已停止同步。':''
+ const refreshNote=syncRefreshError?`刷新界面失败（${syncRefreshError}），已重新获取已保存的入库结果。`:''
+ syncRefreshError=''
+ toast(status+counts+(refreshNote||`每次最多检查 ${result.limit} 项。`))
+}
 async function syncFlow(cmd){
- // 列表、选择和下载共用一次操作锁，始终沿用点击时的配置和版本。
- let target=state,summary='',result
+ let target=state
  const current=()=>state.name===target.name&&state.source==='flow'&&state.remote_id===target.remote_id&&
   state.remote_profile===cmd.profile
- try{
-  if(cmd.op==='sync_projects'){
-   const list=await request('/studio',cmd)
-   summary=`已同步 ${list.found} 个项目，新增 ${list.added} 个。`
+ if(cmd.op==='sync_projects'){
+  const list=await request('/studio',cmd)
+  const summary=`已同步 ${list.found} 个项目（新增 ${list.added} 个）`
+  await refresh(true)
+  if(!sameProfile(cmd))return
+  if(state.name!==cmd.project||state.source!==target.source||state.busy||state.syncing)throw Error('项目已切换或正忙，请稍后手动同步素材')
+  const syncedIds=Array.isArray(list.synced_ids)?list.synced_ids:[]
+  if(target.name&&target.source==='flow'){
+   if(!list.found||!syncedIds.includes(target.remote_id)){
+    return toast(summary+'。当前选中的项目未在本次同步列表中，已保留当前选择。请切换项目或手动点「同步素材」。')
+   }
+  }else{
+   if(!list.found)return toast('未找到可见的 Flow 项目，请确认已登录')
+   // 本地列表包含缓存且按标题排序，只按本次云端返回的顺序选中第一个命中项。
+   target=syncedIds.map(id=>state.project_list?.find(p=>p.source==='flow'&&
+    p.remote_profile===cmd.profile&&p.remote_id===id)).find(Boolean)
+   if(!target)throw Error('请从本次同步的 Flow 项目中选择一个项目')
+   await request('/studio',{...cmd,op:'select',name:target.name})
+   zone=1
    await refresh(true)
    if(!sameProfile(cmd))return
-   if(state.name!==cmd.project||state.source!==target.source||state.busy||state.syncing)throw Error('项目已切换或正忙，请稍后手动同步素材')
-   const syncedIds=Array.isArray(list.synced_ids)?list.synced_ids:[]
-   if(target.name&&target.source==='flow'){
-    if(!list.found||!syncedIds.includes(target.remote_id)){
-     return toast(summary+'当前选中的项目未在本次同步列表中，已保留当前选择。请切换项目或手动点「同步素材」。')
-    }
-   }else{
-    if(!list.found)return toast('未找到可见的 Flow 项目，请确认已登录')
-    target=state.project_list?.find(p=>p.source==='flow'&&p.remote_profile===cmd.profile&&syncedIds.includes(p.remote_id))
-    if(!target)throw Error('请从本次同步的 Flow 项目中选择一个项目')
-    await request('/studio',{...cmd,op:'select',name:target.name})
-    zone=1
-    await refresh(true)
-    if(!sameProfile(cmd))return
-    $('workspace').scrollTop=0
-   }
+   $('workspace').scrollTop=0
   }
-  if(!target.name||!current()||state.busy||state.syncing)throw Error('当前项目已变更或正忙，请重新选择后同步素材')
-  result=await request('/studio',{...cmd,op:'sync_project_media',project:target.name,zone})
- }catch(error){
-  if(sameProfile(cmd))throw Error(summary?summary+'素材同步未完成，'+error.message:error.message)
-  return
+  if(!current()||state.busy||state.syncing)throw Error('当前项目已变更或正忙，请重新选择后同步素材')
+  return toast(summary+'；点击顶部或页面中的「同步素材」可按需拉取图片与视频。')
  }
- const counts=`当前项目新增 ${result.saved_images} 张图片、${result.saved_videos} 个视频，跳过 ${result.skipped} 项，失败 ${result.failed} 项。`
- try{await refresh(true)}
- catch(error){
-  if(sameProfile(cmd))toast(summary+counts+`刷新界面失败（${error.message}）。入库结果已保存，请稍后刷新查看。`)
-  return
- }
+ if(!target.name||!current()||state.busy||state.syncing)throw Error('当前项目已变更或正忙，请重新选择后同步素材')
+ const started=await request('/studio',cmd)
  if(!sameProfile(cmd)||!current())return
- showSyncedMedia(result)
- toast(summary+counts+(summary?'切换其他项目后可点「同步素材」拉取。':`每次最多检查 ${result.limit} 项。`))
+ if(!started.started)throw Error('未能开始同步素材，请稍后重试')
+ syncRefreshError=''
+ state={...state,syncing:true,sync_progress:{current:0,total:0,saved_images:0,saved_videos:0}}
+ schedulePoll()
+ try{await refresh(true)}
+ catch{await refresh(true)} // 只重试状态查询，绝不重发下载请求。
 }
 $('sync').onclick=()=>{if(!locked())return act('sync_projects')}
+$('stopSync').disabled=true
+$('stopSync').onclick=()=>{
+ const sync_id=stoppableSyncId()
+ if(!working&&sync_id!==null)return act('stop_sync',{sync_id})
+}
 function syncMedia(){
  if(!locked()&&state.name&&state.source==='flow')return act('sync_project_media')
 }
@@ -570,11 +626,15 @@ $('save').onclick=async()=>{
  }
  await request('/ui/api/selectors/save',{selectors});toast('适配已保存')
 }
+function schedulePoll(){
+ clearTimeout(pollTimer)
+ pollTimer=setTimeout(poll,state?.busy||state?.syncing?1000:3500)
+}
 async function poll(){
  if(polling)return
  polling=true
  try{if(!working&&!pending.size&&!flushing)await refresh()}
  catch(error){toast(error.message)}
- finally{polling=false;setTimeout(poll,state?.busy?1000:3500)}
+ finally{polling=false;schedulePoll()}
 }
 poll()

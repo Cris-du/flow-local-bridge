@@ -347,7 +347,7 @@ class DesktopStateManager:
             raise BrowserConnectionError("当前浏览器正忙，请等待任务结束后再试。")
         try:
             return self._checked_chrome()
-        except Exception:
+        except BaseException:
             self._browser_lock.release()
             raise
 
@@ -494,7 +494,7 @@ class DesktopStateManager:
                     return {"ok": False, "profile": self.active_profile, "profiles": list_profiles(),
                             "note": note}
 
-                busy = "请先停止生成并关闭独立浏览器，再切换账号配置。"
+                busy = "请先停止同步或生成并关闭独立浏览器，再切换账号配置。"
                 if not self._browser_lock.acquire(blocking=False):
                     return blocked(busy)
                 try:
@@ -514,6 +514,8 @@ class DesktopStateManager:
                         self.active_profile = safe
                         if self.studio.data.get("source") == "flow":
                             self.studio.clear_selection()
+                        else:
+                            self.studio.sync_progress = self.studio.sync_result = None
                         if isinstance(self.api_server.settings, ProfileSettings):
                             self.api_server.settings.active_profile = safe
                         self._saved, self.account_display_name = _read_session(safe)
@@ -534,39 +536,48 @@ class DesktopStateManager:
             key in cmd for key in ("url", "remote_url", "remote_id", "remote_profile")
         ):
             raise ValueError("请从项目列表选择同步目标")
-        with studio.lock:
-            if studio.busy or studio.syncing:
-                raise ValueError("请等待当前操作完成")
-            self.require_profile(cmd.get("profile"), cmd.get("profile_revision"))
-            profile = self.active_profile
-            binding = studio.binding()
-            if op != "sync_projects" and (not studio.name or studio.name != cmd.get("project")
-                                          or binding.source != "flow"):
-                raise ValueError("请选择当前配置中的 Flow 项目")
-            status = self._reserve_browser()
-            studio.syncing = True
+        release_browser = False
         try:
+            with studio.lock:
+                if studio.busy or studio.syncing:
+                    raise flow_sync.SyncError("请等待当前操作完成")
+                self.require_profile(cmd.get("profile"), cmd.get("profile_revision"))
+                profile, revision = self.active_profile, self._profile_revision
+                binding = studio.binding()
+                if op != "sync_projects" and (not studio.name or studio.name != cmd.get("project")
+                                              or binding.source != "flow"):
+                    raise flow_sync.SyncError("请选择当前配置中的 Flow 项目")
+                # 预留失败由 _reserve_browser 清理。成功后直到线程启动，释放责任在本调用。
+                status = self._reserve_browser()
+                release_browser = True
+                studio.syncing = True
+                progress = studio.begin_media_sync() if op == "sync_project_media" else None
             # 唤起会获取 _open_lock，必须先退出 studio.lock。启动后再次核验归属和登录页。
             if not status.running:
                 self._ensure_profile_browser()
-            status = self._checked_chrome(profile)
-            if not status.running or status.login_tab_open:
-                raise BrowserConnectionError("请先打开独立 Chrome，在 Flow 网页完成登录后重试")
+            self._check_sync_browser(profile, revision)
+            if progress is not None:
+                with studio.lock:
+                    if studio.sync_progress is not progress or studio.binding() != binding:
+                        raise flow_sync.SyncError("项目已变更，请重新同步")
+                    studio.worker = threading.Thread(
+                        target=self._sync_media_worker, args=(binding, studio.name, profile, revision, progress),
+                        name="flow-media-sync", daemon=True,
+                    )
+                    studio.worker.start()
+                    release_browser = False
+                return {"started": True}
             with BrowserManager(self.settings, self.selectors, logger=self.logger,
-                                profile_name=profile, observe_only=op != "sync_project_media") as browser:
+                                profile_name=profile, observe_only=True) as browser:
                 if op == "sync_projects":
                     projects = flow_sync.sync_projects(browser, profile)
                     browser.connect()
                     result = studio.merge_projects(projects)
                     # 项目列表还保留旧缓存，自动选择只匹配本次实际读取的项目。
                     return dict(**result, synced_ids=[p.remote_id for p in projects])
-                if op == "open_project":
-                    page = flow_sync.project_page(browser, binding.remote_url)
-                    browser.bring_to_front(page)
-                    return {}
-                return flow_sync.sync_project_media(
-                    browser, binding.remote_url, studio.folder, studio.media_receiver()
-                )
+                page = flow_sync.project_page(browser, binding.remote_url)
+                browser.bring_to_front(page)
+                return {}
         except BrowserConnectionError:
             raise
         except (LoginRequiredError, flow_sync.SyncError) as exc:
@@ -575,9 +586,68 @@ class DesktopStateManager:
             # Playwright 异常可能包含页面文字或导航地址，不进入日志或 API。
             raise ValueError("未能完成 Flow 操作。请检查登录、页面适配和本地目录，已入库的素材会保留") from None
         finally:
+            if release_browser:
+                with studio.lock:
+                    studio.sync_progress = None
+                    studio.syncing = False
+                    self._browser_lock.release()
+
+    def _check_sync_browser(self, profile, revision):
+        self.require_profile(profile, revision)
+        status = self._checked_chrome(profile)
+        if not status.running or status.login_tab_open:
+            raise BrowserConnectionError("请先打开独立 Chrome，在 Flow 网页完成登录后重试")
+
+    def _sync_media_worker(self, binding, project, profile, revision, progress):
+        """Playwright 连接和页面句柄只能由本线程创建、使用、断开。"""
+        studio = self.studio
+        error = ""
+        result = {}
+
+        try:
+            def update(counts):
+                with studio.lock:
+                    progress.update(counts)
+
             with studio.lock:
-                studio.syncing = False
-                self._browser_lock.release()
+                if studio.sync_progress is not progress or studio.name != project or studio.binding() != binding:
+                    return
+                folder = studio.folder
+            receiver = studio.media_receiver(stop_event=studio.stop)
+            if studio.stop.is_set():
+                return
+            self._check_sync_browser(profile, revision)
+            with BrowserManager(self.settings, self.selectors, logger=self.logger,
+                                profile_name=profile, observe_only=False) as browser:
+                result = flow_sync.sync_project_media(
+                    browser, binding.remote_url, folder, receiver, stop_event=studio.stop, on_progress=update
+                )
+        except ProfileOwnershipError:
+            error = "无法确认独立 Chrome 属于当前配置，已停止同步"
+        except (BrowserConnectionError, LoginRequiredError):
+            error = "请检查独立 Chrome 连接，在 Flow 网页完成登录后重试"
+        except flow_sync.SyncError as exc:
+            error = str(exc)
+        except Exception:
+            # 不向日志或界面转发可能带有页面内容、文件名或下载地址的异常。
+            error = "素材同步未完成，请检查登录、页面适配和本地目录，已入库的素材会保留"
+        finally:
+            with studio.lock:
+                try:
+                    if (studio.sync_progress is progress and studio.name == project
+                            and (self.active_profile, self._profile_revision) == (profile, revision)):
+                        counts = {key: result.get(key, progress[key])
+                                  for key in ("saved_images", "saved_videos", "skipped", "failed")}
+                        studio.sync_result = dict(
+                            id=progress["id"], project=project, profile_revision=revision, **counts,
+                            saved=counts["saved_images"] + counts["saved_videos"],
+                            stopped=studio.stop.is_set() or result.get("stopped", False),
+                            error=error, limit=result.get("limit", flow_sync.MAX_MEDIA),
+                        )
+                finally:
+                    studio.sync_progress = None
+                    studio.syncing = False
+                    self._browser_lock.release()
 
     def _ensure_profile_browser(self) -> None:
         """后台真正执行时再次核验，覆盖排队、冷却和重试期间的端口变化。"""

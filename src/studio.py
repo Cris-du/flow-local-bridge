@@ -1,11 +1,13 @@
 """Local project store and single-worker generation queue."""
 import base64
+import hashlib
 import json
 import math
 import os
 import random
 import re
 import shutil
+import stat
 import threading
 import time
 from copy import deepcopy
@@ -14,7 +16,7 @@ from uuid import uuid4
 
 from .browser_manager import BrowserConnectionError, BrowserManager, LoginRequiredError
 from .chrome_launcher import ProfileOwnershipError
-from .config_loader import STUDIO_DELAYS
+from .config_loader import DEFAULT_FLOW_URL, PROJECT_ROOT, STUDIO_DELAYS
 from .flow_sync import SyncError, media_digest
 from .flow_driver import (FlowDriver, CircuitBreakerError, GenerationTimeoutError,
                           GenerationFailedError, DownloadFailedError, SelectorNotFoundError,
@@ -31,6 +33,14 @@ def inside(root, name):
     if not path.is_relative_to(root.resolve()) or path == root.resolve():
         raise ValueError("路径超出项目")
     return path
+
+
+def _plain_directory(path):
+    """lstat 不跟随符号链接。Windows 的 junction 等重解析点也不能作为标题存储目录。"""
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and (
+        os.name != "nt" or not (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    )
 
 
 def reason(error):
@@ -55,20 +65,38 @@ def reason(error):
 class Studio:
     def __init__(self, manager):
         self.manager = manager
+        # _default_outputs_dir 可能已经解析了相对路径，保留配置原路径以识别指回默认根的别名。
+        self._configured_root = PROJECT_ROOT / manager.settings.paths.outputs_dir
         self.root = manager._default_outputs_dir().resolve()
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.busy = False
         self.syncing = False
+        self.sync_progress = self.sync_result = None
+        self._sync_id = 0
         self.until = 0
         self.notice = ""
         self._summaries = {}
+        self._flow_titles = {}
         self.clear_selection()
 
     def clear_selection(self):
-        self.name = ""
-        self.data = dict(rows=[], order=[], pace="标准", source="local")
-        self.notice = ""
+        with self.lock:
+            if self.sync_progress is not None:
+                self.stop.set()
+            self.sync_progress = self.sync_result = None
+            self.name = ""
+            self.data = dict(rows=[], order=[], pace="标准", source="local")
+            self.notice = ""
+
+    def begin_media_sync(self):
+        """由持有工作台与浏览器锁的调用方分配序号，切换项目或配置也不复用。"""
+        self.stop.clear()
+        self._sync_id += 1
+        self.sync_result = None
+        self.sync_progress = dict(id=self._sync_id, current=0, total=0, saved_images=0,
+                                  saved_videos=0, skipped=0, failed=0, stopping=False)
+        return self.sync_progress
 
     def binding(self, data=None, *, check_browser=False):
         try:
@@ -93,7 +121,7 @@ class Studio:
                 stamp = (stat.st_mtime_ns, stat.st_size)
                 cached, item = self._summaries.get(folder.name, (None, None))
                 if stamp != cached:
-                    data = json.loads(path.read_text(encoding="utf8"))
+                    data = self._read_project(path)
                     project = self.binding(data)
                     item = dict(name=folder.name, **project.model_dump(),
                                 images=sum(r["zone"] == 1 for r in data["rows"]),
@@ -112,16 +140,66 @@ class Studio:
     def folder(self):
         return inside(self.root, self.name)
 
-    def _write(self, folder, data):
+    @staticmethod
+    def _binding_key(profile, remote_id):
+        return hashlib.sha256(f"{profile}\n{remote_id}".encode()).hexdigest()
+
+    def _read_project(self, path):
+        data = json.loads(path.read_text(encoding="utf8"))
+        if "binding_sha256" in data:
+            # 仅对新格式重建规范地址。旧记录仍须通过完整的 URL、ID 和配置校验。
+            if data.get("source") != "flow" or "remote_url" in data or "remote_profile" in data:
+                raise ValueError("Flow 项目绑定无效")
+            key = data.pop("binding_sha256")
+            profile, remote_id = self.manager.active_profile, data["remote_id"]
+            if key != self._binding_key(profile, remote_id):
+                raise ProfileOwnershipError()
+            data.update(remote_profile=profile, remote_url=DEFAULT_FLOW_URL.rstrip("/") + "/project/" + remote_id)
+            data.setdefault("title", self._flow_titles.get(key, "Flow 项目 " + remote_id[:8]))
+        return data
+
+    def _allows_flow_title(self, folder, remote_id):
+        default = PROJECT_ROOT / "outputs"
+        return (
+            self._configured_root == self.root == default and folder.parent == default
+            and re.fullmatch(rf"Flow-{re.escape(remote_id)}(?:-[0-9a-f]{{8}})?", folder.name) is not None
+            and _plain_directory(default) and _plain_directory(folder)
+            and self.root.resolve(strict=True) == default.resolve(strict=True) == default
+        )
+
+    def _write(self, name, data):
+        requested = self.root / name
+        folder = inside(self.root, name)
+        project = None
+        if data.get("source") == "flow":
+            # 保留原项目名比对，防止解析后把同样合法的另一子目录当成本项目覆盖。
+            if folder != requested:
+                raise ValueError("项目记录路径无效")
+            project = self.binding(data)
+            key = self._binding_key(project.remote_profile, project.remote_id)
+            data = {k: v for k, v in data.items() if k not in ("remote_url", "remote_profile", "title")}
+            data["binding_sha256"] = key
         dest = inside(folder, STATE)
-        tmp = inside(folder, STATE + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
-        tmp.replace(dest)
+        if project is not None and dest != requested / STATE:
+            raise ValueError("项目记录路径无效")
+        tmp = inside(folder, STATE + "." + uuid4().hex + ".tmp")
+        stream = tmp.open("x", encoding="utf8")
+        try:
+            with stream:
+                if project is not None and self._allows_flow_title(requested, project.remote_id):
+                    data["title"] = project.title
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+            tmp.replace(dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        if project is not None:
+            self._flow_titles[key] = project.title
         self._summaries.pop(folder.name, None)
 
     def save(self):
         self.binding()
-        self._write(self.folder, self.data)
+        self._write(self.name, self.data)
 
     def merge_projects(self, projects):
         """同 Profile 内按远端 ID 合并。云端标题只用于展示，绝不参与路径拼接。"""
@@ -136,11 +214,11 @@ class Studio:
                 if existing:
                     if binding.title != existing["title"]:
                         folder = inside(self.root, existing["name"])
-                        data = json.loads(inside(folder, STATE).read_text(encoding="utf8"))
+                        data = self._read_project(inside(folder, STATE))
                         if self.binding(data).remote_id != binding.remote_id:
                             raise ValueError("项目绑定已变更")
                         data["title"] = binding.title
-                        self._write(folder, data)
+                        self._write(existing["name"], data)
                         if self.name == folder.name:
                             self.data["title"] = binding.title
                         existing["title"] = binding.title
@@ -152,42 +230,109 @@ class Studio:
                 folder.mkdir()
                 for sub in DIRS:
                     inside(folder, sub).mkdir()
-                self._write(folder, dict(rows=[], order=[], pace="标准", **binding.model_dump()))
+                self._write(name, dict(rows=[], order=[], pace="标准", **binding.model_dump()))
                 known[binding.remote_id] = dict(name=name, title=binding.title)
                 added += 1
             return dict(added=added, found=len(projects))
 
-    def media_receiver(self):
-        """按文件内容去重，涵盖同步前已导入或生成的本地版本。"""
-        seen = set()
-        for row in self.data["rows"]:
-            for version in row["versions"]:
+    def media_receiver(self, *, stop_event=None):
+        """索引仅属于本次选择。只信仍有任务行和本地文件的版本。"""
+        with self.lock:
+            selection = self.data
+            versions = [v for row in selection["rows"] for v in row["versions"]]
+        by_digest, by_key = {}, {}
+
+        def valid(key):
+            return isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
+
+        def check_selection():
+            if self.data is not selection:
+                raise SyncError("项目已切换，已停止同步")
+            self.binding()
+
+        def exists(version):
+            if not version or not any(v is version for r in selection["rows"] for v in r["versions"]):
+                return False
+            try:
+                self.media(version["file"])
+                return True
+            except FileNotFoundError:
+                return False
+
+        for version in versions:
+            if stop_event is not None and stop_event.is_set():
+                break
+            with self.lock:
+                check_selection()
                 try:
                     file = self.media(version["file"])
-                    seen.add(version.get("digest") or media_digest(file))
                 except FileNotFoundError:
                     continue
+            # 旧版本可能需要读取大文件，期间允许轮询和停止。
+            try:
+                by_digest[version.get("digest") or media_digest(file)] = version
+            except FileNotFoundError:
+                continue
+            for key in [version.get("remote_key"), *version.get("remote_aliases", [])]:
+                if valid(key):
+                    by_key[key] = version
 
-        def accept(path, digest):
-            if digest in seen:
-                return False
+        def has_remote_key(key):
             with self.lock:
-                self.binding()
+                check_selection()
+                return exists(by_key.get(key))
+
+        def accept(path, digest, *, remote_key=None):
+            if remote_key is not None and not valid(remote_key):
+                raise ValueError("素材指纹无效")
+            with self.lock:
+                check_selection()
+                version = by_digest.get(digest)
+                if exists(version):
+                    if remote_key and not has_remote_key(remote_key):
+                        before = version.copy()
+                        if valid(version.get("remote_key")):
+                            # 多张瓦片可能对应完全相同的文件，保留旧指纹。
+                            version["remote_aliases"] = [*version.get("remote_aliases", []), remote_key]
+                        else:
+                            version["remote_key"] = remote_key
+                        version["digest"] = digest
+                        try:
+                            self.save()
+                        except Exception:
+                            version.clear()
+                            version.update(before)
+                            raise
+                        by_key[remote_key] = version
+                    return False
                 zone = 2 if path.suffix == ".mp4" else 1
                 relative = f"{DIRS[zone-1]}/{uuid4().hex}{path.suffix}"
                 dest = inside(self.folder, relative)
-                with dest.open("xb") as output, path.open("rb") as source:
+            version = dict(file=relative, shot=None, prompt="", digest=digest)
+            if remote_key:
+                version["remote_key"] = remote_key
+            output = dest.open("xb")
+            try:
+                with output, path.open("rb") as source:
                     shutil.copyfileobj(source, output)
-                row = self.add(zone, "", "image" if zone == 1 else "text_to_video", "16:9")
-                row.update(local=True, status="done", source="flow",
-                           versions=[dict(file=relative, shot=None, prompt="", digest=digest)])
-                try:
-                    self.save()
-                except Exception:
-                    self.data["rows"].remove(row)
-                    raise
-                seen.add(digest)
-                return True
+                with self.lock:
+                    check_selection()
+                    row = self.add(zone, "", "image" if zone == 1 else "text_to_video", "16:9")
+                    row.update(local=True, status="done", source="flow", versions=[version])
+                    try:
+                        self.save()
+                    except Exception:
+                        selection["rows"].remove(row)
+                        raise
+                    by_digest[digest] = version
+                    if remote_key:
+                        by_key[remote_key] = version
+                    return True
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
+
+        accept.has_remote_key = has_remote_key
         return accept
 
     def select(self, name, create):
@@ -203,7 +348,7 @@ class Studio:
         else:
             if not (folder / STATE).is_file() or folder.name != name or folder != self.root / name:
                 raise ValueError("找不到项目")
-            data = json.loads(inside(folder, STATE).read_text(encoding="utf8"))
+            data = self._read_project(inside(folder, STATE))
             self.binding(data, check_browser=True)
             data.setdefault("source", "local")
             for row in data["rows"]:
@@ -212,6 +357,7 @@ class Studio:
                     row["error"] = "上次中断，请先核对网页结果"
         for sub in DIRS:
             inside(folder, sub).mkdir(exist_ok=True)
+        self.sync_progress = self.sync_result = None
         self.name, self.data, self.notice = name, data, ""
         self.save()
 
@@ -276,7 +422,16 @@ class Studio:
         with self.lock:
             op = cmd["op"]
             self.manager.require_profile(cmd.get("profile"), cmd.get("profile_revision"))
-            if op == "stop":
+            if op == "stop_sync":
+                sync_id = cmd.get("sync_id")
+                if (type(sync_id) is not int or sync_id <= 0 or not self.syncing or self.sync_progress is None
+                        or cmd.get("project") != self.name or sync_id != self._sync_id
+                        or sync_id != self.sync_progress["id"]):
+                    raise ValueError("当前项目没有对应的素材同步任务")
+                self.stop.set()
+                self.sync_progress["stopping"] = True
+                return
+            if op == "stop" and not self.syncing:
                 self.stop.set()
                 return
             if self.busy or self.syncing:
@@ -480,5 +635,6 @@ class Studio:
             projects = self.project_list()
             return dict(**deepcopy(self.data), name=self.name, projects=[p["name"] for p in projects],
                         project_list=projects, busy=self.busy, syncing=self.syncing,
+                        sync_progress=deepcopy(self.sync_progress), sync_result=deepcopy(self.sync_result),
                         stopping=self.busy and self.stop.is_set(), notice=self.notice,
                         wait=max(0, math.ceil(self.until-time.monotonic())))
