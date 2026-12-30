@@ -1630,14 +1630,32 @@ def test_sync_rejects_foreign_listener_and_revalidates(studio, monkeypatch):
                 assert not m._browser_lock.locked() and not s.syncing
 
 
-def test_offline_sync_visible_projects_and_downloads(studio, offline_edge, monkeypatch, tmp_path):
+@pytest.fixture
+def offline_sync(offline_edge, monkeypatch, tmp_path):
     """所有导航只在隔离的离线浏览器内由内存响应供给，禁止访问真实服务。"""
-    from contextlib import nullcontext
-    context = offline_edge.browser_type.launch_persistent_context(
+    routes, visited = {}, []
+
+    def fulfill(route):
+        visited.append(route.request.url)
+        route.fulfill(body=routes.get(route.request.url, ""), content_type="text/html; charset=utf-8")
+
+    settings = load_settings()
+    browser = browser_manager.BrowserManager(settings, load_selectors(settings.paths.selectors_file))
+    with offline_edge.browser_type.launch_persistent_context(
         tmp_path / "sync-browser", channel="msedge", headless=True,
         args=["--disable-background-networking"], service_workers="block",
-    )
-    context.set_offline(True)
+    ) as context:
+        context.set_offline(True)
+        context.route("**/*", fulfill)
+        monkeypatch.setattr(browser, "connect", lambda: context.browser)
+        yield browser, routes
+        assert set(visited) <= set(routes)
+
+
+def test_offline_sync_visible_projects_and_downloads(studio, offline_sync, monkeypatch):
+    from contextlib import nullcontext
+    browser, routes = offline_sync
+    context = browser.connect().contexts[0]
     active = context.pages[0]
     active.set_content("<input value='untouched'>")
     home = f"""
@@ -1668,19 +1686,10 @@ def test_offline_sync_visible_projects_and_downloads(studio, offline_edge, monke
         <article><img width="40" height="40"><button aria-label="下载"
           onclick="save('invalid.png','YQ==')">下载</button></article>
         <button type="submit" aria-label="开始生成" onclick="alert('禁止提交')">生成</button>"""
-    routes = {chrome.DEFAULT_FLOW_URL: home, FAKE_PROJECT: project}
-    visited = []
-
-    def fulfill(route):
-        visited.append(route.request.url)
-        route.fulfill(body=routes.get(route.request.url, ""), content_type="text/html; charset=utf-8")
-
-    context.route("**/*", fulfill)
+    routes.update({chrome.DEFAULT_FLOW_URL: home, FAKE_PROJECT: project})
     s, m = studio, studio.manager
-    browser = browser_manager.BrowserManager(m.settings, m.selectors)
-    monkeypatch.setattr(browser, "connect", lambda: context.browser)
-    monkeypatch.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(browser))
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop, "BrowserManager", lambda *a, **kw: nullcontext(browser))
         assert s.command(dict(op="sync_projects")) == {"added": 1, "found": 1}
         s.select("Flow-" + FAKE_ID, False)
         assert s.data["title"] == "离线云项目"
@@ -1690,7 +1699,6 @@ def test_offline_sync_visible_projects_and_downloads(studio, offline_edge, monke
         assert second["saved"] == 0 and second["skipped"] == 3 and len(s.data["rows"]) == 2
         assert s.media(s.row("image_001")["versions"][0]["file"]).suffix == ".png"
         assert s.media(s.row("shot_001")["versions"][0]["file"]).suffix == ".mp4"
-        assert set(visited) <= set(routes)
         # Edge 自行打开内置下载浮层，该浮层不是同步创建的业务页，不能主动关闭。
         assert [p for p in context.pages if p.url != "edge://downloads-hub/"] == [active]
         assert active.locator("input").input_value() == "untouched"
@@ -1704,9 +1712,223 @@ def test_offline_sync_visible_projects_and_downloads(studio, offline_edge, monke
             s.command(dict(op="open_project", project=s.name))
         assert len([p for p in context.pages if p.url == FAKE_PROJECT]) == 1
         assert active.locator("input").input_value() == "untouched"
-        assert set(visited) <= set(routes)
-    finally:
-        context.close()
+
+
+def test_offline_sync_icon_tab_and_home_query(offline_sync):
+    browser, routes = offline_sync
+    other = FAKE_ID[:-1] + "d"
+    routes[chrome.DEFAULT_FLOW_URL] = f"""
+        <script>history.replaceState(null, '', '?pli=1')</script>
+        <button role="tab">spark\n快速流程</button>
+        <button>新建项目</button>
+        <a role="tab" href="/other">项目</a>
+        <form><button role="tab">项目</button></form>
+        <button type="SUBMIT" role="tab">Projects</button>
+        <button role="tab" style="white-space:pre-line"
+                onclick="document.querySelector('main').hidden=false">grid_view\n项目</button>
+        <main hidden>
+          <a href="/project/{FAKE_ID}">画册一</a>
+          <a href="/project/{other}">画册二</a>
+          <a href="{FAKE_PROJECT}?pli=1">不规范的绑定</a>
+        </main>"""
+    projects = flow_sync.sync_projects(browser, "default")
+    assert [(p.remote_id, p.title) for p in projects] == [(FAKE_ID, "画册一"), (other, "画册二")]
+
+
+def test_offline_sync_empty_project_links_and_clean_titles(offline_sync):
+    browser, routes = offline_sync
+    first, second, third, fourth = [FAKE_ID[:-1] + digit for digit in "abcd"]
+    routes[chrome.DEFAULT_FLOW_URL] = f"""
+        <style>.project-card a {{ display:block; width:100px; height:30px }}</style>
+        <button role="tab" aria-selected="true"><i class="material-symbols-outlined">folder</i>
+            <span aria-hidden="true">icon</span>Projects</button>
+        <div class="project-card agent-homepage">
+          <a href="/project/{first}" aria-label="Open project 过期标题"></a>
+          <button>更多操作</button><div hidden>隐藏标题</div><div>卡片标题</div>
+        </div>
+        <div class="project-card">
+          <a href="/project/{second}" aria-label="Open project 次选"></a>
+          <span>更新时间</span><h3>标题优先</h3>
+        </div>
+        <div class="project-card"><a href="/project/{third}" aria-label="Open project 英文回退"></a></div>
+        <div class="project-card"><a href="/project/{fourth}" aria-label="打开项目：中文回退"></a></div>"""
+    projects = flow_sync.sync_projects(browser, "default")
+    assert [p.title for p in projects] == ["卡片标题", "标题优先", "英文回退", "中文回退"]
+
+
+def test_offline_sync_seven_level_hover_download(offline_sync, tmp_path):
+    browser, routes = offline_sync
+    routes[FAKE_PROJECT] = """
+        <style>
+          flow-video-tile { display:block; width:320px; height:200px; margin-top:120vh }
+          flow-hotbar-container { display:none }
+          flow-video-tile:hover flow-hotbar-container { display:block }
+        </style>
+        <script>
+          history.replaceState(null, '', '?hl=zh-CN&pli=1')
+          function save() {
+            const link = document.createElement('a')
+            link.download = 'offline.mp4'
+            link.href = 'data:application/octet-stream;base64,AAAAHGZ0eXBpc29t'
+            link.click()
+          }
+        </script>
+        <flow-video-tile>
+          <div><video></video><div><div><div><div>
+            <flow-hotbar-container><button aria-label="下载" onclick="save()">下载</button></flow-hotbar-container>
+          </div></div></div></div></div>
+        </flow-video-tile>"""
+    received = []
+
+    def accept(path, digest):
+        assert path.suffix == ".mp4" and digest == flow_sync.media_digest(path)
+        received.append(path.read_bytes())
+        return True
+
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, accept)
+    assert result == dict(saved=1, skipped=0, failed=0, limit=32)
+    assert received == [b"\x00\x00\x00\x1cftypisom"]
+
+
+def test_offline_sync_rejects_unsafe_media_controls(offline_sync, tmp_path):
+    browser, routes = offline_sync
+    routes[FAKE_PROJECT] = """
+        <style>flow-image-tile {display:block; height:60px} img {width:30px;height:30px}</style>
+        <script>document.onclick = () => history.replaceState(null, '', '/unexpected')</script>
+        <flow-image-tile><img><button type="SUBMIT" aria-label="下载">提交</button></flow-image-tile>
+        <form><img><button aria-label="下载">默认提交</button></form>
+        <flow-image-tile><img><img><button aria-label="下载">多项</button></flow-image-tile>
+        <flow-image-tile><div><img><button aria-label="下载">多按钮</button></div>
+            <button hidden aria-label="Download">更多</button></flow-image-tile>
+        <div role="toolbar"><img><button aria-label="下载">工具栏</button></div>
+        <flow-image-tile onmouseenter="this.querySelector('button').type='submit'">
+            <img><button aria-label="下载">悬停后变为提交</button></flow-image-tile>"""
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
+    assert result == dict(saved=0, skipped=7, failed=0, limit=32)
+
+
+def test_offline_sync_stops_on_hover_redirect(offline_sync, tmp_path, monkeypatch):
+    browser, routes = offline_sync
+    routes[FAKE_PROJECT] = f"""
+        <flow-image-tile style="display:block"
+              onmouseenter="history.replaceState(null, '', '{FAKE_PROJECT[:-1]}d')">
+          <img width="40" height="40"><button aria-label="下载">下载</button>
+        </flow-image-tile>"""
+    page_type = type(browser.connect().contexts[0].pages[0])
+    monkeypatch.setattr(page_type, "expect_download", lambda *a, **kw: pytest.fail("不应尝试下载"))
+    with pytest.raises(flow_sync.SyncError, match="已跳转"):
+        flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
+
+
+def test_offline_sync_skips_format_choices_and_caps_media(offline_sync, tmp_path, monkeypatch):
+    browser, routes = offline_sync
+    routes[FAKE_PROJECT] = """
+        <flow-image-tile style="display:block"><img width="40" height="40">
+          <button aria-label="下载" onclick="document.querySelector('menu').hidden=false">下载</button>
+          <menu hidden><button onclick="history.replaceState(null, '', '/unexpected')">原图</button></menu>
+        </flow-image-tile>""" + '<button aria-label="下载" type="submit">提交</button>' * 32
+    page_type = type(browser.connect().contexts[0].pages[0])
+    expect = page_type.expect_download
+    monkeypatch.setattr(page_type, "expect_download", lambda page, **kw: expect(page, timeout=1000))
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
+    assert result == dict(saved=0, skipped=31, failed=1, limit=32)
+
+
+def test_check_page_requires_same_project_origin_and_login_state(offline_flow):
+    page, driver, _ = offline_flow
+    browser = driver.browser
+    page.goto(FAKE_PROJECT + "?hl=zh-CN")
+    flow_sync.check_page(browser, page, FAKE_PROJECT)
+    with pytest.raises(flow_sync.SyncError):
+        flow_sync.check_page(browser, page, chrome.DEFAULT_FLOW_URL)
+    for address in (
+        FAKE_PROJECT[:-1] + "d?pli=1", FAKE_PROJECT + "/more", FAKE_PROJECT + "/",
+        FAKE_PROJECT.replace("https:", "http:"), FAKE_PROJECT.replace(".com/", ".com.invalid/"),
+        FAKE_PROJECT.replace(".com/", ".com:444/"), FAKE_PROJECT + "#other",
+        FAKE_PROJECT + "?continue=/other", chrome.DEFAULT_FLOW_URL,
+    ):
+        page.goto(address)
+        with pytest.raises(flow_sync.SyncError, match="已跳转"):
+            flow_sync.check_page(browser, page, FAKE_PROJECT)
+    page.goto("https://accounts.google.com/login")
+    with pytest.raises(chrome.LoginRequiredError):
+        flow_sync.check_page(browser, page, FAKE_PROJECT)
+
+
+def test_offline_sync_rejects_create_buttons_and_nested_tab_controls(offline_sync):
+    browser, routes = offline_sync
+    clicks = []
+    browser.connect().contexts[0].expose_function("reportClick", clicks.append)
+    routes[chrome.DEFAULT_FLOW_URL] = f"""
+        <script>
+          document.addEventListener('click', event => {{
+            event.preventDefault()
+            reportClick(event.target.closest('#projects') ? 'projects' : 'unsafe')
+          }}, true)
+        </script>
+        <button>项目</button>
+        <button><i aria-hidden="true">＋</i>项目</button>
+        <button role="tab"><i class="material-symbols-outlined">add</i>项目</button>
+        <button role="tab"><span aria-hidden="true">＋</span>新建项目</button>
+        <button role="tab">add 项目</button><button role="tab">项目设置</button>
+        <button role="tab">grid_view项目</button>
+        <a href="/other"><span role="tab">项目</span></a>
+        <form><button role="tab" type="button">Projects</button></form>
+        <div role="tab">项目<a href="/other"></a></div>
+        <div role="tab">项目<span aria-hidden="true"><button>操作</button></span></div>
+        <div role="tab">项目<input type="submit"></div>
+        <button role="tab" id="projects">grid_view<br>项目</button>
+        <a href="{FAKE_PROJECT}">离线画册</a>"""
+    assert len(flow_sync.sync_projects(browser, "default")) == 1
+    assert clicks == ["projects"]
+
+
+def test_offline_sync_rejects_toolbar_ancestors_before_and_after_hover(offline_sync, tmp_path):
+    browser, routes = offline_sync
+    events = []
+    browser.connect().contexts[0].expose_function("reportEvent", events.append)
+    media = '<img width="40" height="40"><button type="button" aria-label="下载">下载</button>'
+    routes[FAKE_PROJECT] = f"""
+        <style>flow-image-tile {{ display:block; height:60px }}</style>
+        <script>document.addEventListener('click', () => reportEvent('click'), true)</script>
+        <div role="toolbar"><div>{media}</div></div>
+        <div role="menubar"><flow-image-tile><div>{media}</div></flow-image-tile></div>
+        <header><div>{media}</div></header><nav><div>{media}</div></nav>
+        <footer><div>{media}</div></footer><form><div>{media}</div></form>
+        <div><flow-image-tile onmouseenter="this.parentElement.setAttribute('role','toolbar'); reportEvent('hover')">
+            {media}
+        </flow-image-tile></div>"""
+    result = flow_sync.sync_project_media(browser, FAKE_PROJECT, tmp_path, lambda *_: pytest.fail("误下载"))
+    assert events == ["hover"]  # 最后一张悬停后才移入工具栏，所有下载按钮均为零点击。
+    assert result == dict(saved=0, skipped=7, failed=0, limit=32)
+
+
+def test_offline_sync_isolates_nested_cards_and_excludes_title_controls(offline_sync):
+    browser, routes = offline_sync
+    outer, inner, menu, plain = [FAKE_ID[:-1] + digit for digit in "abcd"]
+    routes[chrome.DEFAULT_FLOW_URL] = f"""
+        <style>.project-card a {{ display:block; width:100px; height:24px }}</style>
+        <button role="tab" aria-selected="true">项目</button>
+        <div class="project-card">
+          <a href="/project/{outer}" aria-label="Open project 外层回退"></a>
+          <div class="project-card">
+            <a href="https://flow.google.com/project/{inner}" aria-label="Open project 旧标题"></a>
+            <h3>内层<span>标题</span><button>更多选项</button><a href="/other">链接</a>
+                <span role="button">重命名</span><span role="menu">删除</span></h3>
+          </div>
+        </div>
+        <div class="project-card">
+          <a href="/project/{menu}" aria-label="打开项目：菜单回退"></a>
+          <div role="menu"><span>删除</span></div><button>更多选项</button>
+        </div>
+        <div class="project-card">
+          <a href="/project/{plain}"></a>
+          <div class="project-card"><h3>嵌套占位</h3></div><span>独立标题</span>
+        </div>"""
+    projects = flow_sync.sync_projects(browser, "default")
+    assert {p.remote_id: p.title for p in projects} == {
+        outer: "外层回退", inner: "内层标题", menu: "菜单回退", plain: "独立标题",
+    }
 
 
 def test_bound_project_redirect_blocks_generation(studio, offline_edge, monkeypatch):

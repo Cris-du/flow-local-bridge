@@ -8,7 +8,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from uuid import uuid4
+
+from playwright.sync_api import Error as PlaywrightError
 
 from .browser_manager import LoginRequiredError
 from .config_loader import DEFAULT_FLOW_URL
@@ -32,9 +35,28 @@ def _verified_browser(browser):
     return client
 
 
+def _same_flow_page(actual, expected):
+    """仅放行浏览器附加的语言和登录提示参数，绑定地址仍须规范。"""
+    try:
+        if expected not in (DEFAULT_FLOW_URL, DEFAULT_FLOW_URL.rstrip("/")):
+            project_id(expected)
+        target, current = urlsplit(expected), urlsplit(actual)
+    except ValueError:
+        return False
+    return (
+        current.scheme == target.scheme and current.netloc == target.netloc
+        and (current.path or "/") == (target.path or "/")
+        and not current.fragment
+        and (not current.query or all(
+            re.fullmatch(r"pli=[0-9]+|hl=[a-zA-Z0-9-]+", part)
+            for part in current.query.split("&")
+        ))
+    )
+
+
 def check_page(browser, page, url):
     client = _verified_browser(browser)
-    if page not in client.contexts[0].pages or page.url != url:
+    if page not in client.contexts[0].pages or page.is_closed() or not _same_flow_page(page.url, url):
         raise SyncError("页面已跳转，已停止操作。请检查 Flow 项目地址和访问权限")
 
 
@@ -86,7 +108,7 @@ def _temporary_page(browser, url):
 
 
 def _settled_items(page, selector, limit):
-    """仅收取当前可见列表。给异步渲染留时间，不翻页、不滚动抓取。"""
+    """仅收取当前已渲染的列表。给异步渲染留时间，不翻页、不滚动抓取。"""
     items = page.locator(selector)
     deadline = time.monotonic() + 6
     last = 0
@@ -99,23 +121,83 @@ def _settled_items(page, selector, limit):
     return items.element_handles()[:limit]
 
 
+def _is_projects_tab(tab, rules):
+    """先排除创建操作与嵌套控件，再核对整个标签的可见文字。"""
+    return tab.evaluate(r"""(el, icon) => {
+        if (el.getAttribute('role') !== 'tab' || el.form ||
+            el.closest('a,form,input,select,textarea,[href],:disabled,[aria-disabled="true"]') ||
+            el.getAttribute('type')?.trim().toLowerCase() === 'submit') return false;
+        const controls = 'a,button,input,select,textarea,form,[role="button"],[role="link"],[role="tab"],[role="menuitem"]';
+        if (el.parentElement?.closest(controls) || el.querySelector(controls)) return false;
+
+        const create = /[+＋]|新建|创建|\b(?:add|create|new)(?:\b|_)/i;
+        if (create.test(el.getAttribute('aria-label')) || create.test(el.title)) return false;
+        const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        while (nodes.nextNode()) {
+            const node = nodes.currentNode, parent = node.parentElement;
+            const text = node.data.trim();
+            if (!text || !parent.checkVisibility({checkVisibilityCSS: true})) continue;
+            if (create.test(text)) return false;
+            if (!parent.closest(icon)) parts.push(text);
+        }
+        const label = parts.join(' ').replace(/^grid_view\s+/i, '').replace(/\s+/g, '');
+        return /^(项目|Projects)$/i.test(label);
+    }""", rules["icon"])
+
+
+def _projects_tab(page, rules):
+    candidates = page.locator(rules["projects_tab"]).and_(page.get_by_role("tab"))
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        for tab in candidates.element_handles():
+            if _is_projects_tab(tab, rules):
+                return tab
+        page.wait_for_timeout(150)
+    raise SyncError("未找到可见的「项目」标签，请确认已登录并检查页面适配")
+
+
+def _project_title(link, rules):
+    """多项目卡片只信当前链接的标签，单项目卡片只取本层非交互文本。"""
+    text = link.evaluate("""(link, rules) => {
+        const card = link.closest(rules.project_card);
+        if (card && [...card.querySelectorAll('a[href]')].some(
+            other => other !== link && other.pathname?.startsWith('/project/'))) return '';
+
+        // 旧版没有卡片容器，标题直接在当前链接内。
+        const root = card || link;
+        const ignore = rules.project_ignore + ',menu,[role="menu"],[role="menubar"],[role="menuitem"],input,select,textarea';
+        const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let first = '', heading = null, title = '';
+        while (nodes.nextNode()) {
+            const node = nodes.currentNode, el = node.parentElement;
+            if (!node.data.trim() || el.closest(rules.project_card) !== card ||
+                el.closest(rules.icon) || !el.checkVisibility({checkVisibilityCSS: true})) continue;
+            const control = el.closest(ignore);
+            if (control && !(root === link && control === link)) continue;
+            const owner = el.closest(rules.project_title);
+            if (owner && root.contains(owner)) {
+                heading ||= owner;
+                if (owner === heading) title += node.data;
+            } else {
+                first ||= node.data;
+            }
+        }
+        return (title || first).trim();
+    }""", rules)
+    if not text:
+        label = link.get_attribute("aria-label") or ""
+        text = re.sub(r"^(?:Open\s+project\b|打开项目)\s*[:：]?\s*", "", label.strip(), flags=re.I)
+    return text.splitlines()[0].strip()[:100] if text else ""
+
+
 def sync_projects(browser, profile):
     rules = browser.selectors["sync"]
     projects = {}
     with _temporary_page(browser, DEFAULT_FLOW_URL) as page:
-        tab = page.locator(rules["projects_tab"]).filter(
-            has_text=re.compile(r"^\s*(项目|Projects)\s*$", re.I)
-        ).first
-        try:
-            tab.wait_for(state="visible", timeout=6000)
-        except Exception:
-            raise SyncError("未找到可见的「项目」标签，请确认已登录并检查页面适配") from None
+        handle = _projects_tab(page, rules)
         check_page(browser, page, DEFAULT_FLOW_URL)
-        # 选择器即使被改动也不能使同步过程点击表单提交或其他操作。
-        handle = tab.element_handle()
-        if not handle.evaluate("""el => (el.tagName === 'BUTTON' || el.getAttribute('role') === 'tab')
-            && !el.form && !el.href && el.getAttribute('type') !== 'submit'
-            && /^(项目|Projects)$/i.test(el.innerText.trim())"""):
+        if not _is_projects_tab(handle, rules):
             raise SyncError("无法确认项目标签，已停止同步")
         if handle.get_attribute("aria-selected") != "true":
             handle.click(timeout=4000)
@@ -130,9 +212,7 @@ def sync_projects(browser, profile):
                 continue
             if key in projects or not card.is_visible():
                 continue
-            heading = card.query_selector(rules["project_title"])
-            text = (heading or card).inner_text().strip().splitlines()
-            title = (text[0] if text else card.get_attribute("aria-label") or "").strip()[:100]
+            title = _project_title(card, rules)
             projects[key] = StudioProject(
                 source="flow", remote_id=key, remote_url=url, remote_profile=profile,
                 title=title or "Flow 项目 " + key[:8],
@@ -176,19 +256,27 @@ def media_digest(path):
 
 
 def _media_card(button, rules):
-    """限制在与下载按钮最近、只含一项媒体的卡片，排除工具栏及提交按钮。"""
-    if not button.is_visible() or not button.evaluate("""el => el.tagName === 'BUTTON'
-        && !(el.form && el.type === 'submit') && el.getAttribute('type') !== 'submit'
+    """悬停前后均检查整条祖先链，再在八层内核对单媒体、单下载按钮。"""
+    if not button.evaluate("""el => el.tagName === 'BUTTON' && !el.form && !el.hasAttribute('href')
+        && !el.closest('a,[role="link"],[role="toolbar"],[role="menubar"],header,nav,footer,form')
+        && el.getAttribute('type')?.trim().toLowerCase() !== 'submit'
         && /^(下载|Download)$/i.test(el.getAttribute('aria-label') || '')"""):
         return None
+    in_tile = button.evaluate("(el, tile) => !!el.closest(tile)", rules["media_tile"])
     node = button
-    for _ in range(5):
+    for _ in range(8):
         node = node.query_selector(rules["parent"])
-        if node is None or node.evaluate("el => ['BODY','HTML','MAIN'].includes(el.tagName)"):
+        if node is None or node.evaluate("el => ['BODY','HTML','MAIN','NAV','HEADER'].includes(el.tagName)"):
+            return None
+        if in_tile and not node.evaluate("(el, tile) => el.matches(tile)", rules["media_tile"]):
+            continue
+        if not in_tile and node.query_selector(rules["media_tile"]):
             return None
         media = node.query_selector_all(rules["media"])
-        if len(media) == 1 and len(node.query_selector_all(rules["download"])) == 1:
-            return media[0]
+        if media or in_tile:
+            if len(media) == 1 and media[0].is_visible() and len(node.query_selector_all(rules["download"])) == 1:
+                return node
+            return None
     return None
 
 
@@ -214,15 +302,27 @@ def sync_project_media(browser, url, folder, accept):
             check_page(browser, page, url)
             with TemporaryDirectory(dir=folder) as temp:
                 try:
-                    if _media_card(button, rules) is None:
+                    card = _media_card(button, rules)
+                    if card is None:
                         skipped += 1
                         continue
+                    # 后台页连续下载时，浏览器可能降低用于判断元素稳定性的帧率。
+                    card.scroll_into_view_if_needed(timeout=6000)
+                    card.hover(timeout=6000)
+                    button.wait_for_element_state("visible", timeout=2500)
+                    # 悬停可以触发重绘、换页或替换按钮。点击前重新核对归属和同一张卡片。
+                    current = _media_card(button, rules)
+                    if current is None or not card.evaluate("(el, other) => el === other", current):
+                        skipped += 1
+                        continue
+                    check_page(browser, page, url)
                     with page.expect_download(timeout=10000) as event:
                         button.click(timeout=3000)
                     path = save_download(event.value, Path(temp) / uuid4().hex, (*IMAGE_TYPES, ".mp4"))
                     if not _matches_media_type(path):
                         raise ValueError("文件与媒体格式不符")
-                except Exception:
+                except (PlaywrightError, OSError, ValueError):
+                    # 仅弹出格式/清晰度菜单时等待下载超时，记本项失败，不代选或再次点击。
                     failed += 1
                     continue
                 check_page(browser, page, url)

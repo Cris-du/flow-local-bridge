@@ -156,10 +156,14 @@
   "image_preview": ["img:visible"],
   "sync": {
     "projects_tab": "[role='tab']:visible,button:visible",
+    "icon": "[aria-hidden='true'],[class*='material-symbols'],[class*='material-icons']",
     "project_link": "a[href^='/project/']:visible,a[href^='https://flow.google.com/project/']:visible",
-    "project_title": "h1:visible,h2:visible,h3:visible,h4:visible,[role='heading']:visible",
-    "download": "button[aria-label='下载']:visible,button[aria-label='Download' i]:visible",
-    "media": "video:visible,img:visible",
+    "project_card": ".project-card",
+    "project_title": "h1,h2,h3,h4,[role='heading'],.project-title,.project-card-title",
+    "project_ignore": "a,button,[role='button'],[role='link'],time,script,style",
+    "download": "button[aria-label='下载'],button[aria-label='Download' i]",
+    "media_tile": "flow-video-tile,flow-image-tile",
+    "media": "video,img",
     "parent": "xpath=.."
   }
 }
